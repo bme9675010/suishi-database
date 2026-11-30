@@ -17,6 +17,8 @@
 - **課程分類** — 課程可歸到「學習 / 工作 / 投資 / 家庭」底下,也可以維持未分類
 - **全域搜尋** — 不用先選課程,直接關鍵字搜所有課程的檔名/標題
 - **自動對帳** — 直接在 Drive 增刪檔案後,App 會自動把索引表對齊實際內容
+- **錄音逐字稿** — 每晚用這台電腦的 GPU 跑本機 Whisper,把新的上課錄音轉成逐字稿(不用 API key、不用付費)
+- **AI 重點整理** — 每晚由 Claude 排程任務把同一堂課的逐字稿、照片、筆記合成一份重點整理
 
 ## 架構
 
@@ -25,7 +27,11 @@ apps-script/    後端(Google Apps Script):Web API、收件夾掃描、歸檔、
 pwa/            前端(單一 HTML 檔的 PWA):拍照、筆記、搜尋、離線佇列
 docs/           安裝與使用說明
 tests/          後端邏輯的回歸測試
+local/          在個人電腦上跑的部分:本機 Whisper 轉逐字稿、每晚重點整理任務的指示
 ```
+
+逐字稿與重點整理不經過後端:本機程式直接讀寫 Google Drive for desktop 同步到 G: 槽的資料夾,
+後端只負責在對帳時把它們登進索引表。細節看 [local/README.md](./local/README.md)。
 
 技術上刻意維持精簡:**沒有建置步驟、沒有相依套件、沒有 CDN**。前端就是一個自足的 `index.html`(手刻 Range API 做富文字編輯,沒有引入編輯器函式庫),後端就是一份可以直接貼進 Apps Script 編輯器的 `Code.gs`,測試只用 Node 內建模組。
 
@@ -41,6 +47,7 @@ tests/          後端邏輯的回歸測試
 
 ```bash
 node --test
+python -m unittest discover -s local/tests
 ```
 
 零相依,不用先 `npm install`。測試用 Node 內建的 `vm` 把真正的 `apps-script/Code.gs` 載進沙箱,只把 Apps Script 專屬服務換成替身——測到的是實際會部署上去的那份程式碼,不是另外抄一份邏輯。推送時 CI 也會跑同一份測試。

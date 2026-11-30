@@ -151,6 +151,25 @@ test('補登時會依檔案所在的類型資料夾判斷類型,不是硬猜 MIM
   assert.strictEqual(ctx.sheet._rows[0][1], '筆記');
 });
 
+test('本機產生的逐字稿、重點整理補登時標成正確類型,不會被 MIME 猜成「文件」', () => {
+  // 這兩種檔案不經過後端上傳,是本機 Whisper / Claude 排程直接寫進雲端硬碟同步資料夾的,
+  // 唯一進索引表的路就是對帳補登。純文字的 MIME 只猜得出「文件」,App 的分類篩選就會找不到。
+  const transcript = makeFile({ id: 't1', name: '錄音_20260723_1331_A課.txt', mimeType: 'text/plain' });
+  const summary = makeFile({ id: 's1', name: '重點整理_20260723_A課.md', mimeType: 'text/markdown' });
+  const ctx = setup(
+    [courseFolder('A課', '逐字稿', [transcript]), courseFolder('B課', '重點整理', [summary])],
+    [],
+    [transcript, summary]
+  );
+
+  ctx.env.reconcileIndex();
+
+  const typeByName = {};
+  ctx.sheet._rows.forEach(function (r) { typeByName[r[3]] = r[1]; });
+  assert.strictEqual(typeByName['錄音_20260723_1331_A課.txt'], '逐字稿');
+  assert.strictEqual(typeByName['重點整理_20260723_A課.md'], '重點整理');
+});
+
 test('回傳耗時(ms),讓前端可以顯示、及早看出愈跑愈久的趨勢', () => {
   const ctx = setup([courseFolder('A課', '照片', [])], [], []);
 

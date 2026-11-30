@@ -1,0 +1,11 @@
+{
+  "// 說明": "複製成 config.json 再修改(config.json 不會進 git)。沒寫到的項目使用 transcribe.py 裡的預設值。",
+  "library_root": "G:\\我的雲端硬碟\\隨時資料庫",
+  "model": "large-v3-turbo",
+  "device": "cuda",
+  "compute_type": "float16",
+  "hotwords": {
+    "_default": "",
+    "範例課程名稱": "這門課 常出現的 專有名詞 用空白隔開"
+  }
+}

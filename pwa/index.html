@@ -501,6 +501,8 @@
       <button type="button" class="browse-type-chip" data-type="筆記">📝</button>
       <button type="button" class="browse-type-chip" data-type="Podcast">🎧</button>
       <button type="button" class="browse-type-chip" data-type="文件">📄</button>
+      <button type="button" class="browse-type-chip" data-type="逐字稿" title="錄音逐字稿">📜</button>
+      <button type="button" class="browse-type-chip" data-type="重點整理" title="AI 重點整理">✨</button>
     </div>
     <ul class="browse-course-list" id="browseCourseList"></ul>
     <div class="dialog-actions">
@@ -520,6 +522,8 @@
       <button type="button" class="browse-type-chip" data-type="筆記">📝</button>
       <button type="button" class="browse-type-chip" data-type="Podcast">🎧</button>
       <button type="button" class="browse-type-chip" data-type="文件">📄</button>
+      <button type="button" class="browse-type-chip" data-type="逐字稿" title="錄音逐字稿">📜</button>
+      <button type="button" class="browse-type-chip" data-type="重點整理" title="AI 重點整理">✨</button>
     </div>
     <ul class="browse-course-list" id="searchResultList"></ul>
     <div class="dialog-actions">
@@ -565,6 +569,13 @@
 <script>
 (function () {
   'use strict';
+
+  // 索引表「類型」欄 → 圖示。課程瀏覽、搜尋、空間管理共用同一份,新增類型只改這裡。
+  // 逐字稿由本機 Whisper、重點整理由 Claude 排程任務產生(見 local/README.md)。
+  var TYPE_ICON = {
+    'Podcast': '🎧', '錄音': '🎙️', '照片': '📷', '筆記': '📝', '文件': '📄',
+    '逐字稿': '📜', '重點整理': '✨'
+  };
 
   // ---------- 設定 ----------
   var settings = {
@@ -1030,7 +1041,7 @@
 
       var icon = document.createElement('span');
       icon.className = 'browse-icon';
-      icon.textContent = f.type === '照片' ? '📷' : (f.type === '錄音' ? '🎙️' : (f.type === '筆記' ? '📝' : (f.type === 'Podcast' ? '🎧' : '📄')));
+      icon.textContent = TYPE_ICON[f.type] || '📄';
 
       var name = document.createElement('span');
       name.className = 'browse-name';
@@ -1083,7 +1094,7 @@
     return n + ' B';
   }
 
-  var TYPE_ICON = { 'Podcast': '🎧', '錄音': '🎙️', '照片': '📷', '筆記': '📝', '文件': '📄' };
+  
 
   document.getElementById('openStorage').addEventListener('click', function () {
     if (!isConfigured()) { toast('請先填寫連線設定'); return; }

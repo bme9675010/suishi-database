@@ -1,0 +1,11 @@
+# 本機轉錄的執行環境。安裝在 %USERPROFILE%\.suishi-transcribe\.venv(見 local/README.md),
+# 不要裝在 repo 裡:repo 在 OneDrive 底下,1GB 以上的 CUDA 函式庫會被一直同步。
+faster-whisper==1.2.1
+# faster-whisper 1.2.1 呼叫 av.open(metadata_errors=...),PyAV 19 拿掉了這個參數 → 每個檔案都 TypeError。
+# 18.1.0 因為解碼記憶體錯誤被下架,用 18.1.1。
+av==18.1.1
+# GPU 用的 CUDA 12 函式庫,用 pip 裝在 venv 裡就好,不需要另外安裝 CUDA Toolkit
+nvidia-cublas-cu12==12.*
+nvidia-cudnn-cu12==9.*
+# Whisper 的中文輸出常混簡體,轉成台灣繁體用字
+opencc-python-reimplemented==0.1.7

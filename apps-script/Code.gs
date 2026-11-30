@@ -910,7 +910,13 @@ function isCleanedRow(url) {
   return !String(url || '').trim();
 }
 
-const TYPE_FOLDER_NAME = { photo: '照片', audio: '錄音', note: '筆記', podcast: 'Podcast', doc: '文件' };
+// transcript / summary 不是由後端產生的:逐字稿由本機 Whisper(local/transcribe.py)、重點整理由
+// Claude 排程任務寫進 Google 雲端硬碟同步資料夾。後端只需要認得這兩個資料夾名稱,
+// 對帳補登時才會標成正確類型,而不是被 inferTypeFolderName 用 MIME 猜成「文件」。
+const TYPE_FOLDER_NAME = {
+  photo: '照片', audio: '錄音', note: '筆記', podcast: 'Podcast', doc: '文件',
+  transcript: '逐字稿', summary: '重點整理'
+};
 
 // 課程分類保留字。分類本身只是根目錄底下的普通資料夾,課程可以選擇性歸到裡面分組管理;
 // 沒被指定分類的課程維持現況(資料夾直接在根目錄下,不建分類這層)。
@@ -1674,7 +1680,7 @@ function reconcileIndex() {
 
 /**
  * 遞迴收集 folder 底下(含各層子資料夾)所有「未被丟進垃圾桶」的檔案,回傳 { file, type } 陣列。
- * type 判斷方式:走訪路徑上只要經過一個名稱剛好是「照片/錄音/筆記/文件」(TYPE_FOLDER_NAME 的值)
+ * type 判斷方式:走訪路徑上只要經過一個名稱剛好是「照片/錄音/筆記/文件/逐字稿/重點整理…」(TYPE_FOLDER_NAME 的值)
  * 的資料夾,就記住這個名稱當作類型,比對純猜 MIME 更準(例如筆記是純文字檔,MIME 猜不出來是筆記
  * 還是一般文件,但只要它躺在「筆記」資料夾底下,就照資料夾說的算)。找不到已知類型資料夾時,
  * type 是 null,由呼叫端退回用 inferTypeFolderName() 猜 MIME。

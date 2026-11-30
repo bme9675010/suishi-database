@@ -5,3 +5,7 @@ Code_check_tmp.js
 # 系統/編輯器雜項
 .DS_Store
 Thumbs.db
+
+# 本機轉錄的個人設定(可能含課程熱詞),範本是 local/config.example.json
+local/config.json
+__pycache__/

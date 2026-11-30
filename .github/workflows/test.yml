@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps-script/**'
       - 'tests/**'
+      - 'local/**'
       - '.github/workflows/test.yml'
   pull_request:
   workflow_dispatch:
@@ -23,3 +24,10 @@ jobs:
       # 沒有任何相依套件,不用 npm install —— 測試只用 Node 內建的 node:test / node:assert / node:vm
       - name: Run tests
         run: node --test
+      # 本機轉錄腳本的測試:只用標準函式庫 + 假的 Whisper 模型,不需要 GPU 或 faster-whisper
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run local transcription tests
+        run: python -m unittest discover -s local/tests -v
