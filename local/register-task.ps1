@@ -16,8 +16,10 @@ $triggers = @(
     (New-ScheduledTaskTrigger -Daily -At $At),
     (New-ScheduledTaskTrigger -Daily -At $BackupAt)
 )
-# 刻意不開 StartWhenAvailable(開機登入就補跑):錯過時改在中午補跑,不要一早開機就佔用 GPU。
+# StartWhenAvailable:排定時間電腦沒開的話,下次開機登入後補跑(三層保險:22:00 → 開機補跑 → 12:00)。
+# 補跑完之後到了 12:00 還是會再觸發一次,但錄音都轉好了,幾秒就結束。
 $settings = New-ScheduledTaskSettingsSet `
+    -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Hours 4) `
     -MultipleInstances IgnoreNew
