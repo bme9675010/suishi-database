@@ -173,6 +173,15 @@ class TranscriberTest(unittest.TestCase):
         self.assertEqual(kwargs["language"], "zh")
         self.assertIn("繁體", kwargs["initial_prompt"])
 
+    def test_影片模式_自動偵測語言且不套上課提示與熱詞(self):
+        model = FakeModel()
+        tr = t.Transcriber(config(hotwords={"_default": "Python"}), factory=make_factory([model]))
+        tr.transcribe(Path("v.mp4"), "", media=True)
+        kwargs = model.calls[0][1]
+        self.assertIsNone(kwargs["language"])
+        self.assertIsNone(kwargs["initial_prompt"])
+        self.assertIsNone(kwargs["hotwords"])
+
     def test_空白段落被濾掉(self):
         model = FakeModel(segments=[(0, 1, "  "), (1, 2, "有內容")])
         segments, _ = t.Transcriber(config(), factory=make_factory([model])).transcribe(Path("a"), "")

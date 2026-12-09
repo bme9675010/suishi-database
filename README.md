@@ -19,6 +19,7 @@
 - **自動對帳** — 直接在 Drive 增刪檔案後,App 會自動把索引表對齊實際內容
 - **錄音逐字稿** — 每晚用這台電腦的 GPU 跑本機 Whisper,把新的上課錄音轉成逐字稿(不用 API key、不用付費)
 - **AI 重點整理** — 每晚由 Claude 排程任務把同一堂課的逐字稿、照片、筆記合成一份重點整理
+- **待研究** — 隨手丟 FB/Threads/GitHub/新聞連結和截圖,每天 17:00 由 Claude 分析值不值得實驗;影片連結會在本機下載轉逐字稿、擷取關鍵畫面([說明](./docs/research-guide.md))
 
 ## 架構
 
@@ -27,7 +28,7 @@ apps-script/    後端(Google Apps Script):Web API、收件夾掃描、歸檔、
 pwa/            前端(單一 HTML 檔的 PWA):拍照、筆記、搜尋、離線佇列
 docs/           安裝與使用說明
 tests/          後端邏輯的回歸測試
-local/          在個人電腦上跑的部分:本機 Whisper 轉逐字稿、每晚重點整理任務的指示
+local/          在個人電腦上跑的部分:本機 Whisper 轉逐字稿(含待研究影片)、Claude 排程任務的指示
 ```
 
 逐字稿與重點整理不經過後端:本機程式直接讀寫 Google Drive for desktop 同步到 G: 槽的資料夾,
@@ -42,6 +43,7 @@ local/          在個人電腦上跑的部分:本機 Whisper 轉逐字稿、每
 
 看 [docs/SETUP.md](./docs/SETUP.md)(Apps Script 部署、GitHub Pages 設定、各功能使用方式)。
 手機錄音的操作步驟另外看 [docs/ios-shortcut-guide.md](./docs/ios-shortcut-guide.md)。
+「待研究」的用法與 iPhone 分享選單捷徑看 [docs/research-guide.md](./docs/research-guide.md)。
 
 ## 測試
 

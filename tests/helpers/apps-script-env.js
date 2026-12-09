@@ -82,7 +82,12 @@ function makeFile(spec) {
     moveTo: function (folder) { spec.movedTo = folder; return api; },
     getBlob: function () {
       spec.blobRead = true; // 讀成 blob 代表「整個檔案進記憶體」,大檔案要避免
-      return { getName: function () { return spec.name; }, setName: function (n) { spec.name = n; } };
+      return {
+        getName: function () { return spec.name; },
+        setName: function (n) { spec.name = n; },
+        // 待研究的分析結果檔要讀內容;spec.content 給字串即可
+        getDataAsString: function () { return spec.content === undefined ? '' : spec.content; }
+      };
     },
     _spec: spec
   };
@@ -181,7 +186,8 @@ function makeSheet(rows) {
       };
     },
     appendRow: function (r) { rows.push(r); },
-    deleteRow: function (row) { rows.splice(row - 2, 1); }
+    deleteRow: function (row) { rows.splice(row - 2, 1); },
+    setFrozenRows: function () {}
   };
 }
 
@@ -244,7 +250,11 @@ function loadCodeGs(overrides) {
     Logger: { log: function () {} },
     Utilities: {
       newBlob: function (content, type, name) {
-        return { _content: content, _type: type, _name: name, setName: function (n) { this._name = n; } };
+        return {
+          _content: content, _type: type, _name: name,
+          setName: function (n) { this._name = n; },
+          getName: function () { return this._name; }
+        };
       },
       getUuid: function () { return 'test-uuid'; },
       // 要真的照格式字串輸出,否則像「筆記_年月日_課程」這種用多次 formatDate 組出來的
@@ -257,7 +267,8 @@ function loadCodeGs(overrides) {
           .replace(/MM/g, pad(d.getMonth() + 1))
           .replace(/dd/g, pad(d.getDate()))
           .replace(/HH/g, pad(d.getHours()))
-          .replace(/mm/g, pad(d.getMinutes()));
+          .replace(/mm/g, pad(d.getMinutes()))
+          .replace(/ss/g, pad(d.getSeconds()));
       },
       base64Decode: function () { return []; }
     },

@@ -37,6 +37,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import research_media  # noqa: E402  同資料夾的模組;工作排程器從別的目錄執行時也要找得到
 # 模型、venv、紀錄檔放這裡。刻意不用 %LOCALAPPDATA%:Claude 桌面版這類封裝 App 寫進 AppData 的檔案
 # 會被 Windows 重導到 App 自己的沙箱資料夾,工作排程器執行時就找不到了。
 DATA_DIR = Path(os.environ.get("SUISHI_TRANSCRIBE_HOME") or (Path.home() / ".suishi-transcribe"))
@@ -67,6 +69,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 熱詞:每門課可以各自設定專有名詞,提高辨識準確度。"_default" 套用到所有課程。
     "hotwords": {"_default": ""},
     "model_dir": str(DATA_DIR / "models"),
+    # 待研究的影片連結(research_media.py):超過這個長度就不下載,避免一支直播錄影佔掉整晚
+    "media_max_hours": 3,
+    "ffmpeg_path": "ffmpeg",
 }
 
 log = logging.getLogger("transcribe")
@@ -172,7 +177,8 @@ def find_jobs(root: Path) -> list[Job]:
     jobs: list[Job] = []
     for dirpath, dirnames, filenames in os.walk(root):
         # 收件夾裡是還沒歸檔的原始檔,不處理;歸檔後自然會出現在課程的錄音資料夾裡
-        dirnames[:] = [d for d in dirnames if d != INBOX_FOLDER and not d.startswith(".")]
+        # 底線開頭是系統資料夾(_收件夾、_待研究…),不是課程
+        dirnames[:] = [d for d in dirnames if d != INBOX_FOLDER and not d.startswith((".", "_"))]
         if Path(dirpath).name != AUDIO_FOLDER:
             continue
         for name in sorted(filenames):
@@ -266,28 +272,29 @@ class Transcriber:
         except Exception as exc:  # noqa: BLE001 - 任何 GPU 載入問題都退回 CPU
             self._fallback(exc)
 
-    def transcribe(self, audio: Path, course: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def transcribe(self, audio: Path, course: str, *, media: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """media=True 是待研究的網路影片:自動偵測語言(很多是英文),也不套「上課錄音」的提示詞和熱詞。"""
         self.ensure_loaded()
         try:
-            return self._run(audio, course)
+            return self._run(audio, course, media)
         except Exception as exc:  # noqa: BLE001
             # CUDA 函式庫缺檔常常要到第一次真的辨識才會爆,所以載入成功不代表 GPU 可用
             if self.fell_back or not is_gpu_error(exc):
                 raise
             self._fallback(exc)
-            return self._run(audio, course)
+            return self._run(audio, course, media)
 
-    def _run(self, audio: Path, course: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _run(self, audio: Path, course: str, media: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         c = self.config
-        hotwords = " ".join(
+        hotwords = "" if media else " ".join(
             h for h in (c["hotwords"].get("_default", ""), c["hotwords"].get(course, "")) if h
         ).strip()
         segments_iter, info = self.model.transcribe(
             str(audio),
-            language=c["language"] or None,
+            language=None if media else (c["language"] or None),
             beam_size=c["beam_size"],
             vad_filter=c["vad_filter"],
-            initial_prompt=c["initial_prompt"] or None,
+            initial_prompt=None if media else (c["initial_prompt"] or None),
             hotwords=hotwords or None,
         )
         # faster-whisper 回傳 generator,走訪時才真正開始辨識
@@ -418,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
     root = Path(config["library_root"])
 
+    media_jobs: list[research_media.MediaJob] = []
     if args.file:
         audio = args.file.resolve()
         jobs = [Job(audio, transcript_path_for(audio), course_name_for(audio))]
@@ -426,26 +434,36 @@ def main(argv: list[str] | None = None) -> int:
             log.error("找不到資料庫資料夾 %s —— Google 雲端硬碟(Drive for desktop)有沒有開著、登入了嗎?", root)
             return 2
         jobs = find_jobs(root)
+        media_jobs = research_media.find_media_jobs(root)
     if args.limit:
         jobs = jobs[: args.limit]
 
-    log.info("待轉錄 %d 個檔案", len(jobs))
-    if args.dry_run or not jobs:
+    log.info("待轉錄 %d 個錄音、%d 支待研究影片", len(jobs), len(media_jobs))
+    if args.dry_run or not (jobs or media_jobs):
         for job in jobs:
             log.info("  %s → %s", job.audio, job.transcript.name)
+        for mj in media_jobs:
+            log.info("  [影片] %s → 媒體/%s/", mj.url, mj.item_id)
         return 0
 
     if config["device"] != "cpu":
         register_cuda_dlls()
+    state = FailureState(DATA_DIR / "failures.json")
     with RunLock(DATA_DIR / "run.lock"):
-        transcriber = Transcriber(config)
-        result = process(jobs, transcriber, FailureState(DATA_DIR / "failures.json"), args.retry_failed)
+        transcriber = Transcriber(config)  # 模型在第一次轉錄時才載入,沒工作就不佔 GPU
+        result = process(jobs, transcriber, state, args.retry_failed)
+        media_done, media_failed = research_media.process_media(
+            media_jobs, transcriber, state, max_fails=MAX_FAILS, write_atomically=write_atomically,
+            fmt_ts=fmt_ts, to_traditional=to_traditional,
+            max_seconds=float(config["media_max_hours"]) * 3600,
+            frame_extractor=research_media.make_frame_extractor(config["ffmpeg_path"]),
+            retry_failed=args.retry_failed)
 
-    log.info("結束:完成 %d、失敗 %d、略過 %d。紀錄檔:%s",
-             len(result.done), len(result.failed), len(result.skipped), log_file)
+    log.info("結束:錄音完成 %d、失敗 %d、略過 %d;影片完成 %d、失敗 %d。紀錄檔:%s",
+             len(result.done), len(result.failed), len(result.skipped), len(media_done), len(media_failed), log_file)
     if transcriber.fell_back:
         log.warning("這次是用 CPU 跑的(GPU 問題:%s)", transcriber.fallback_reason)
-    return 1 if result.failed else 0
+    return 1 if (result.failed or media_failed) else 0
 
 
 if __name__ == "__main__":

@@ -9,3 +9,8 @@ nvidia-cublas-cu12==12.*
 nvidia-cudnn-cu12==9.*
 # Whisper 的中文輸出常混簡體,轉成台灣繁體用字
 opencc-python-reimplemented==0.1.7
+# 待研究的影片連結下載(research_media.py)。yt-dlp 是 GitHub 20 萬星以上、持續維護的專案;
+# yt-dlp-ejs 是同一個組織出的 YouTube 解碼元件,搭配電腦上的 Node.js 使用。
+# 鎖版本:不會在背景自己更新。YouTube 改版導致下載失敗時,再手動升級這兩個。
+yt-dlp==2026.12.6
+yt-dlp-ejs==0.9.0

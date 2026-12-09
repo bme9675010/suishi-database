@@ -242,6 +242,7 @@ function extractFileId(url) {
  *   ?action=podcastJobStatus&passKey=xxx     → 回傳目前 Podcast 背景下載工作的進度(見 startPodcastJob())
  *   ?action=storage&passKey=xxx              → 回傳 Drive 容量狀況與這個系統各類型的佔用
  *   ?action=cleanupList&type=Podcast&passKey=xxx → 回傳可清理的檔案清單(依大小由大到小)
+ *   ?action=researchList&passKey=xxx[&includeClosed=1] → 待研究清單(順便併入 AI 分析結果)
  *   (無參數)                                 → 健康檢查,瀏覽器打開網址確認服務正常
  */
 function doGet(e) {
@@ -316,6 +317,25 @@ function routeGet(e) {
       return jsonResponse({ ok: false, error: 'unauthorized' });
     }
     return jsonResponse({ ok: true, files: listCleanupCandidates(param.type || 'Podcast', props) });
+  }
+
+  if (action === 'researchList') {
+    if (param.passKey !== props.getProperty('PASS_KEY')) {
+      return jsonResponse({ ok: false, error: 'unauthorized' });
+    }
+    // 打開清單時順手把 Claude 寫好的分析結果併進來,不用另外排程。搶不到鎖就先跳過,
+    // 照樣回傳目前的清單,下次打開再併。
+    let imported = 0;
+    const lock = LockService.getScriptLock();
+    if (lock.tryLock(5000)) {
+      try {
+        imported = importResearchResults(props);
+      } finally {
+        lock.releaseLock();
+      }
+    }
+    const r = listResearchItems(props, param.includeClosed === '1');
+    return jsonResponse({ ok: true, items: r.items, closedCount: r.closedCount, imported: imported });
   }
 
   if (action === 'podcastJobStatus') {
@@ -499,6 +519,15 @@ function doPost(e) {
     }
     if (body.action === 'saveNote') {
       return handleSaveNote(body, props);
+    }
+    if (body.action === 'addResearch') {
+      return jsonResponse(Object.assign({ ok: true }, addResearchItem(body, props)));
+    }
+    if (body.action === 'addResearchScreenshots') {
+      return jsonResponse(Object.assign({ ok: true }, addResearchScreenshots(body, props)));
+    }
+    if (body.action === 'setResearchStatus') {
+      return jsonResponse(Object.assign({ ok: true }, setResearchStatus(body, props)));
     }
 
     if (!body.base64Data || !body.filename) {
@@ -954,6 +983,9 @@ function getCourseFoldersUnderRoot(root, inboxId) {
   while (it.hasNext()) {
     const folder = it.next();
     if (folder.getId() === inboxId || folder.isTrashed()) continue;
+    // 底線開頭是系統保留資料夾(_收件夾、_待研究…),不是課程。不擋的話「_待研究」會被
+    // 當成一門課登記進課程清單,裡面的截圖、分析檔也會被對帳補登進索引表。
+    if (folder.getName().charAt(0) === '_') continue;
     if (CATEGORY_LIST.indexOf(folder.getName()) !== -1) {
       const sub = folder.getFolders();
       while (sub.hasNext()) {
@@ -1712,4 +1744,304 @@ function inferTypeFolderName(mime) {
   if (mime && mime.indexOf('image/') === 0) return '照片';
   if (mime && (mime.indexOf('audio/') === 0 || mime.indexOf('video/') === 0)) return '錄音';
   return '文件';
+}
+
+// ============ 待研究(稍後研究的連結、截圖) ============
+//
+// 在 FB/Threads/新聞看到有興趣、但來不及處理的東西,先丟進來;每天由 Claude 排程任務分析,
+// 使用者在 App 裡快速決定「要實驗/略過/已完成」。
+//
+// 資料流(後端、本機程式、Claude 之間只透過檔案交接,Claude 不需要任何寫入雲端的權限):
+//   App/捷徑 → addResearchItem → 索引表「待研究」分頁一列 + _待研究/待分析/<id>.json
+//   本機 transcribe.py → 讀待分析,影片連結用 yt-dlp 下載 → _待研究/媒體/<id>/逐字稿.txt、畫面_NN.jpg
+//   Claude 排程任務 → 讀待分析+截圖+媒體 → 寫 _待研究/分析結果/<id>.json
+//   App 打開清單 → importResearchResults 把分析結果併回索引表,刪掉已處理的請求檔
+//
+// 「請求版本」是為了處理競態:Claude 分析到一半,使用者又補了截圖 → 待分析檔被改寫成新版本。
+// 舊版本的分析結果照樣存下來,但不會把請求檔刪掉、也不會改狀態,下次分析時會連同新截圖再跑一次。
+
+const RESEARCH_FOLDER_NAME = '_待研究';
+const RESEARCH_SHEET_NAME = '待研究';
+const RESEARCH_HEADER = ['ID', '收集時間', '連結', '備註', '截圖', '來源', '狀態', '標題', '分析', '建議', '分析時間', '請求版本', '更新時間'];
+const RESEARCH_COLUMNS = RESEARCH_HEADER.length;
+// 欄位在一列陣列裡的位置(0 起算)
+const RC = { id: 0, createdAt: 1, url: 2, note: 3, shots: 4, source: 5, status: 6, title: 7, analysis: 8, recommendation: 9, analyzedAt: 10, version: 11, updatedAt: 12 };
+const RESEARCH_STATUS = { pending: '待分析', review: '待評估', needShot: '需要截圖', trying: '要實驗', skipped: '略過', done: '已完成' };
+// 使用者能自己切換的狀態;「待分析」「需要截圖」只由系統設定
+const RESEARCH_USER_STATUSES = ['待評估', '要實驗', '略過', '已完成'];
+const RESEARCH_CLOSED_STATUSES = ['略過', '已完成'];
+const RESEARCH_RECOMMENDATIONS = ['值得試', '觀望', '略過'];
+const RESEARCH_MAX_SHOTS_PER_REQUEST = 6;
+const RESEARCH_MAX_SHOTS_PER_ITEM = 12;
+const RESEARCH_ID_PATTERN = /^\d{8}-\d{6}-[a-z0-9]{4}$/i;
+const RESEARCH_SHOT_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/gif': 'gif' };
+
+function getResearchFolders(props) {
+  const lib = DriveApp.getFolderById(props.getProperty('ROOT_FOLDER_ID'));
+  const research = getOrCreateFolder(lib, RESEARCH_FOLDER_NAME);
+  return {
+    research: research,
+    shots: getOrCreateFolder(research, '截圖'),
+    requests: getOrCreateFolder(research, '待分析'),
+    results: getOrCreateFolder(research, '分析結果')
+  };
+}
+
+function getResearchSheet(props) {
+  const ss = SpreadsheetApp.openById(props.getProperty('SHEET_ID'));
+  let sheet = ss.getSheetByName(RESEARCH_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(RESEARCH_SHEET_NAME);
+    sheet.appendRow(RESEARCH_HEADER);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+/** 連結只接受 http/https —— 擋掉 javascript: 之類的網址,前端顯示成可點的連結才安全 */
+function normalizeResearchUrl(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  if (s.length > 2048 || !/^https?:\/\/[^\s<>"]+$/i.test(s)) throw new Error('連結格式不正確,只接受 http:// 或 https:// 開頭的網址');
+  return s;
+}
+
+function newResearchId(now) {
+  const rand = String(Utilities.getUuid()).replace(/[^a-z0-9]/gi, '').slice(0, 4).toLowerCase();
+  return Utilities.formatDate(now, 'Asia/Taipei', 'yyyyMMdd-HHmmss') + '-' + rand;
+}
+
+/** 「請求版本」用 v+毫秒,不用 ISO 字串:寫進試算表的 ISO 字串可能被自動轉成日期,比對就會失準 */
+function newResearchVersion() {
+  return 'v' + Date.now();
+}
+
+function saveResearchShots(folders, id, startIndex, shots) {
+  return shots.map(function (shot, i) {
+    const mime = RESEARCH_SHOT_TYPES[shot && shot.mimeType] ? shot.mimeType : 'image/jpeg';
+    if (!shot || !shot.base64Data) throw new Error('截圖資料是空的');
+    const name = '待研究_' + id + '_' + (startIndex + i) + '.' + RESEARCH_SHOT_TYPES[mime];
+    const blob = Utilities.newBlob(Utilities.base64Decode(shot.base64Data), mime, name);
+    const file = folders.shots.createFile(blob);
+    return { id: file.getId(), name: name };
+  });
+}
+
+function parseResearchShots(value) {
+  try {
+    const arr = JSON.parse(value || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+/** 寫(或改寫)待分析請求檔。同名舊檔先丟垃圾桶,資料夾裡每個 id 永遠只有一份最新的請求。 */
+function writeResearchRequest(folders, row, reason) {
+  const name = row[RC.id] + '.json';
+  trashFilesByName(folders.requests, name);
+  const request = {
+    id: row[RC.id],
+    version: row[RC.version],
+    reason: reason,
+    url: row[RC.url],
+    note: row[RC.note],
+    screenshots: parseResearchShots(row[RC.shots]).map(function (s) { return s.name; }),
+    createdAt: row[RC.createdAt] instanceof Date ? row[RC.createdAt].toISOString() : String(row[RC.createdAt])
+  };
+  folders.requests.createFile(Utilities.newBlob(JSON.stringify(request, null, 2), 'application/json', name));
+}
+
+function trashFilesByName(folder, name) {
+  const it = folder.getFilesByName(name);
+  while (it.hasNext()) {
+    const f = it.next();
+    if (!f.isTrashed()) f.setTrashed(true);
+  }
+}
+
+function findResearchRowNumber(sheet, id) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return -1;
+  const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) === String(id)) return i + 2;
+  }
+  return -1;
+}
+
+function addResearchItem(body, props) {
+  const url = normalizeResearchUrl(body.url);
+  const note = String(body.note || '').trim().slice(0, 2000);
+  const shots = Array.isArray(body.screenshots) ? body.screenshots : [];
+  if (shots.length > RESEARCH_MAX_SHOTS_PER_REQUEST) throw new Error('一次最多 ' + RESEARCH_MAX_SHOTS_PER_REQUEST + ' 張截圖');
+  if (!url && !note && shots.length === 0) throw new Error('請至少提供連結、備註或截圖其中一項');
+
+  // 捷徑在網路不穩時可能重送;同一個 clientId 只建一筆
+  if (wasUploadProcessed(body.clientId, props)) return { duplicate: true };
+
+  const now = new Date();
+  const id = newResearchId(now);
+  const folders = getResearchFolders(props);
+  const savedShots = saveResearchShots(folders, id, 1, shots);
+  const source = body.source === '捷徑' ? '捷徑' : 'App';
+  const row = [id, now, url, note, JSON.stringify(savedShots), source, RESEARCH_STATUS.pending, '', '', '', '', newResearchVersion(), now];
+
+  getResearchSheet(props).appendRow(row);
+  writeResearchRequest(folders, row, 'new');
+  rememberUploadProcessed(body.clientId, props);
+  return { id: id, status: RESEARCH_STATUS.pending };
+}
+
+function addResearchScreenshots(body, props) {
+  const id = String(body.id || '');
+  const shots = Array.isArray(body.screenshots) ? body.screenshots : [];
+  if (shots.length === 0) throw new Error('沒有收到截圖');
+  if (shots.length > RESEARCH_MAX_SHOTS_PER_REQUEST) throw new Error('一次最多 ' + RESEARCH_MAX_SHOTS_PER_REQUEST + ' 張截圖');
+  if (wasUploadProcessed(body.clientId, props)) return { duplicate: true };
+
+  const sheet = getResearchSheet(props);
+  const rowNumber = findResearchRowNumber(sheet, id);
+  if (rowNumber === -1) throw new Error('找不到這筆待研究項目');
+  const row = sheet.getRange(rowNumber, 1, 1, RESEARCH_COLUMNS).getValues()[0];
+
+  const existing = parseResearchShots(row[RC.shots]);
+  if (existing.length + shots.length > RESEARCH_MAX_SHOTS_PER_ITEM) throw new Error('每筆最多 ' + RESEARCH_MAX_SHOTS_PER_ITEM + ' 張截圖');
+  const folders = getResearchFolders(props);
+  const saved = saveResearchShots(folders, id, existing.length + 1, shots);
+
+  row[RC.shots] = JSON.stringify(existing.concat(saved));
+  // 還沒做決定的才回到「待分析」;已經按了要實驗/略過/已完成的保留使用者的決定,只是重新分析內容
+  if ([RESEARCH_STATUS.review, RESEARCH_STATUS.needShot, RESEARCH_STATUS.pending].indexOf(row[RC.status]) !== -1) {
+    row[RC.status] = RESEARCH_STATUS.pending;
+  }
+  row[RC.version] = newResearchVersion();
+  row[RC.updatedAt] = new Date();
+  sheet.getRange(rowNumber, 1, 1, RESEARCH_COLUMNS).setValues([row]);
+  writeResearchRequest(folders, row, 'screenshotAdded');
+  rememberUploadProcessed(body.clientId, props);
+  return { id: id, status: row[RC.status], screenshots: existing.length + saved.length };
+}
+
+function setResearchStatus(body, props) {
+  const status = String(body.status || '');
+  if (RESEARCH_USER_STATUSES.indexOf(status) === -1) throw new Error('不支援的狀態');
+  const sheet = getResearchSheet(props);
+  const rowNumber = findResearchRowNumber(sheet, String(body.id || ''));
+  if (rowNumber === -1) throw new Error('找不到這筆待研究項目');
+  sheet.getRange(rowNumber, RC.status + 1).setValue(status);
+  sheet.getRange(rowNumber, RC.updatedAt + 1).setValue(new Date());
+  return { id: body.id, status: status };
+}
+
+function clipText(v, max) {
+  return String(v === undefined || v === null ? '' : v).slice(0, max);
+}
+
+/**
+ * 分析結果是 AI 讀了網頁/截圖之後寫的,內容來源不可信。存進索引表前一律截長度、
+ * 只留已知欄位、連結只收 http/https;前端也一律用 textContent 顯示。
+ */
+function sanitizeResearchAnalysis(r) {
+  const links = (Array.isArray(r.links) ? r.links : [])
+    .map(function (u) { return String(u || '').trim(); })
+    .filter(function (u) { return u.length <= 500 && /^https?:\/\/[^\s<>"]+$/i.test(u); })
+    .slice(0, 5);
+  return {
+    title: clipText(r.title, 120),
+    kind: clipText(r.kind, 20),
+    summary: clipText(r.summary, 1500),
+    usefulFor: clipText(r.usefulFor, 800),
+    cost: clipText(r.cost, 400),
+    reason: clipText(r.reason, 800),
+    recommendation: RESEARCH_RECOMMENDATIONS.indexOf(r.recommendation) !== -1 ? r.recommendation : '觀望',
+    needsScreenshot: r.needsScreenshot === true,
+    needsScreenshotReason: clipText(r.needsScreenshotReason, 200),
+    mediaNote: clipText(r.mediaNote, 200),
+    links: links
+  };
+}
+
+/** 把 Claude 寫的分析結果併回索引表。回傳併入的筆數。 */
+function importResearchResults(props) {
+  const folders = getResearchFolders(props);
+  const sheet = getResearchSheet(props);
+  let imported = 0;
+
+  const files = folders.results.getFiles();
+  const list = [];
+  while (files.hasNext()) list.push(files.next()); // 先收集再處理,邊走訪邊丟垃圾桶可能跳過檔案
+  list.forEach(function (file) {
+    if (file.isTrashed() || !/\.json$/i.test(file.getName())) return;
+    let r = null;
+    try {
+      if (file.getSize() <= 200 * 1024) r = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+    } catch (err) {
+      r = null;
+    }
+    const id = r && String(r.id || '');
+    const rowNumber = (id && RESEARCH_ID_PATTERN.test(id) && file.getName() === id + '.json')
+      ? findResearchRowNumber(sheet, id) : -1;
+    if (rowNumber === -1) {
+      // 格式壞掉或對不到項目:丟掉這份結果。請求檔還在,下次分析會重做
+      Logger.log('略過無效的分析結果:' + file.getName());
+      file.setTrashed(true);
+      return;
+    }
+
+    const row = sheet.getRange(rowNumber, 1, 1, RESEARCH_COLUMNS).getValues()[0];
+    const analysis = sanitizeResearchAnalysis(r);
+    row[RC.title] = analysis.title;
+    row[RC.analysis] = JSON.stringify(analysis);
+    row[RC.recommendation] = analysis.recommendation;
+    row[RC.analyzedAt] = new Date();
+    row[RC.updatedAt] = new Date();
+    if (String(r.requestVersion || '') === String(row[RC.version])) {
+      trashFilesByName(folders.requests, id + '.json');
+      if (row[RC.status] === RESEARCH_STATUS.pending) {
+        row[RC.status] = analysis.needsScreenshot ? RESEARCH_STATUS.needShot : RESEARCH_STATUS.review;
+      }
+    }
+    sheet.getRange(rowNumber, 1, 1, RESEARCH_COLUMNS).setValues([row]);
+    file.setTrashed(true);
+    imported++;
+  });
+  return imported;
+}
+
+function toIso(v) {
+  return v instanceof Date ? v.toISOString() : (v ? String(v) : '');
+}
+
+function listResearchItems(props, includeClosed) {
+  const sheet = getResearchSheet(props);
+  const lastRow = sheet.getLastRow();
+  const rows = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, RESEARCH_COLUMNS).getValues() : [];
+  let closedCount = 0;
+  const items = [];
+  rows.forEach(function (row) {
+    if (!row[RC.id]) return;
+    const closed = RESEARCH_CLOSED_STATUSES.indexOf(row[RC.status]) !== -1;
+    if (closed) closedCount++;
+    if (closed && !includeClosed) return;
+    let analysis = null;
+    try { analysis = row[RC.analysis] ? JSON.parse(row[RC.analysis]) : null; } catch (err) { analysis = null; }
+    items.push({
+      id: String(row[RC.id]),
+      createdAt: toIso(row[RC.createdAt]),
+      url: String(row[RC.url] || ''),
+      note: String(row[RC.note] || ''),
+      screenshots: parseResearchShots(row[RC.shots]).map(function (s) {
+        return { name: s.name, url: 'https://drive.google.com/file/d/' + s.id + '/view' };
+      }),
+      source: String(row[RC.source] || ''),
+      status: String(row[RC.status] || ''),
+      title: String(row[RC.title] || ''),
+      analysis: analysis,
+      analyzedAt: toIso(row[RC.analyzedAt]),
+      updatedAt: toIso(row[RC.updatedAt])
+    });
+  });
+  items.sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : (a.createdAt > b.createdAt ? -1 : 0); });
+  return { items: items, closedCount: closedCount };
 }

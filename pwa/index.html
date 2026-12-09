@@ -326,6 +326,31 @@
   }
   .sync-now-btn:disabled { opacity: .5; }
 
+  /* ---------- 待研究 ---------- */
+  .research-form textarea { width: 100%; min-height: 54px; resize: vertical; box-sizing: border-box; }
+  .research-form .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .research-form .row .shot-count { flex: 1; font-size: 12px; color: var(--muted); }
+  .research-form button { padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: var(--text); font-size: 13px; }
+  .research-form button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 700; }
+  ul.research-list { list-style: none; margin: 0; padding: 0; max-height: 55vh; overflow-y: auto; }
+  ul.research-list > li { border-bottom: 1px solid var(--border); padding: 10px 0; font-size: 13px; }
+  ul.research-list > li.empty { color: var(--muted); text-align: center; }
+  .research-head { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+  .research-title { font-weight: 700; flex: 1; min-width: 0; word-break: break-word; }
+  .research-badge { flex-shrink: 0; font-size: 11px; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--border); color: var(--muted); }
+  .research-badge.rec-try { border-color: #22c55e; color: #22c55e; }
+  .research-badge.rec-wait { border-color: #eab308; color: #eab308; }
+  .research-badge.rec-skip { border-color: var(--muted); }
+  .research-badge.need-shot { border-color: #f97316; color: #f97316; }
+  .research-meta { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+  .research-meta a { color: var(--accent); }
+  .research-body { margin-top: 6px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .research-body .label { color: var(--muted); }
+  .research-warn { margin-top: 6px; color: #f97316; font-size: 12px; }
+  .research-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .research-actions button { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text); font-size: 12px; }
+  .research-actions button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+
   #toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: #111827; color: var(--text); padding: 10px 16px; border-radius: 10px;
@@ -436,6 +461,8 @@
 </div>
 
 <div class="footer-links">
+  <button class="settings-link" id="openResearch">🔖 待研究</button>
+  <span class="footer-dot">·</span>
   <button class="settings-link" id="openManageCourses">管理課程</button>
   <span class="footer-dot">·</span>
   <button class="settings-link" id="openSearch">全域搜尋</button>
@@ -507,6 +534,33 @@
     <ul class="browse-course-list" id="browseCourseList"></ul>
     <div class="dialog-actions">
       <button id="closeBrowseCourse">關閉</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="researchDialog">
+  <div class="dialog-body">
+    <h3>🔖 待研究</h3>
+    <div class="research-form">
+      <input type="url" id="researchUrl" placeholder="貼上連結(FB、Threads、GitHub、新聞、YouTube…)" autocomplete="off">
+      <textarea id="researchNote" placeholder="備註(選填):為什麼有興趣、想拿來做什麼"></textarea>
+      <div class="row">
+        <button type="button" id="researchPickShots">📎 附截圖</button>
+        <span class="shot-count" id="researchShotCount"></span>
+        <button type="button" class="primary" id="researchSubmit">加入</button>
+      </div>
+      <input type="file" id="researchShotInput" accept="image/*" multiple hidden>
+      <input type="file" id="researchAddShotInput" accept="image/*" multiple hidden>
+    </div>
+    <p class="hint-text">AI 每天 17:00 分析一次。FB、Threads 要登入才看得到,AI 讀不到的會標「需要截圖」,打開連結截圖後按「補截圖」即可。沒做決定的項目會一直留著。</p>
+    <div class="browse-type-filter" id="researchFilter" style="margin-top:10px">
+      <button type="button" class="browse-type-chip active" data-filter="open">待處理</button>
+      <button type="button" class="browse-type-chip" data-filter="trying">要實驗</button>
+      <button type="button" class="browse-type-chip" data-filter="all">全部</button>
+    </div>
+    <ul class="research-list" id="researchList"></ul>
+    <div class="dialog-actions">
+      <button id="closeResearch">關閉</button>
     </div>
   </div>
 </dialog>
@@ -1701,6 +1755,242 @@
 
   // 每筆上傳的唯一識別碼。伺服器歸檔成功但回應在網路上掉了時,手機會重送;
   // 後端靠這個識別碼認出「這筆剛剛已經處理過」,直接回成功而不是再建一份重複檔案。
+  // ---------- 待研究 ----------
+  // 隨手丟進來的連結/截圖,每天 17:00 由 Claude 分析;這裡只負責收集、顯示、讓使用者做決定。
+  // 分析內容來自 AI 讀網頁的結果,一律用 textContent 顯示,不插 HTML。
+  var researchDialog = document.getElementById('researchDialog');
+  var researchListEl = document.getElementById('researchList');
+  var researchFilterEl = document.getElementById('researchFilter');
+  var researchUrlEl = document.getElementById('researchUrl');
+  var researchNoteEl = document.getElementById('researchNote');
+  var researchShotCountEl = document.getElementById('researchShotCount');
+  var researchSubmitBtn = document.getElementById('researchSubmit');
+  var researchPendingShots = [];
+  var researchItems = [];
+  var researchFilter = 'open';
+  var researchAddShotTarget = null;
+  var RESEARCH_REC_CLASS = { '值得試': 'rec-try', '觀望': 'rec-wait', '略過': 'rec-skip' };
+  var RESEARCH_OPEN = ['待分析', '待評估', '需要截圖'];
+
+  document.getElementById('openResearch').addEventListener('click', function () {
+    if (!isConfigured()) { toast('請先填寫連線設定'); return; }
+    researchDialog.showModal();
+    loadResearch();
+  });
+  document.getElementById('closeResearch').addEventListener('click', function () { researchDialog.close(); });
+
+  Array.prototype.forEach.call(researchFilterEl.children, function (chip) {
+    chip.addEventListener('click', function () {
+      researchFilter = chip.dataset.filter;
+      Array.prototype.forEach.call(researchFilterEl.children, function (c) { c.classList.toggle('active', c === chip); });
+      loadResearch();
+    });
+  });
+
+  /** 截圖縮到寬 1280 以內的 JPEG:文字還看得清楚,上傳快很多(iPhone 原始截圖是好幾 MB 的 PNG) */
+  function shrinkImage(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var scale = Math.min(1, 1280 / img.naturalWidth);
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.naturalWidth * scale);
+        canvas.height = Math.round(img.naturalHeight * scale);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        resolve({ base64Data: canvas.toDataURL('image/jpeg', 0.85).split(',')[1], mimeType: 'image/jpeg' });
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('圖片讀不出來')); };
+      img.src = url;
+    });
+  }
+
+  function shrinkAll(files) {
+    return Promise.all(Array.prototype.slice.call(files, 0, 6).map(shrinkImage));
+  }
+
+  document.getElementById('researchPickShots').addEventListener('click', function () {
+    document.getElementById('researchShotInput').click();
+  });
+  document.getElementById('researchShotInput').addEventListener('change', function (e) {
+    var files = e.target.files;
+    if (!files || !files.length) return;
+    if (files.length > 6) toast('一次最多 6 張,只取前 6 張');
+    shrinkAll(files).then(function (shots) {
+      researchPendingShots = shots;
+      researchShotCountEl.textContent = '已選 ' + shots.length + ' 張截圖';
+    }).catch(function (err) { toast(err.message); });
+    e.target.value = '';
+  });
+
+  function postResearch(body) {
+    body.passKey = settings.passKey;
+    return fetch(settings.gasUrl, { method: 'POST', body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.ok) throw new Error(data.error || '失敗');
+        return data;
+      });
+  }
+
+  researchSubmitBtn.addEventListener('click', function () {
+    var url = researchUrlEl.value.trim();
+    var note = researchNoteEl.value.trim();
+    if (!url && !note && researchPendingShots.length === 0) { toast('請貼連結、寫備註或附截圖'); return; }
+    if (url && !/^https?:\/\//i.test(url)) { toast('連結要 http:// 或 https:// 開頭'); return; }
+    researchSubmitBtn.disabled = true;
+    researchSubmitBtn.textContent = '上傳中…';
+    postResearch({ action: 'addResearch', url: url, note: note, screenshots: researchPendingShots, source: 'App', clientId: newClientId() })
+      .then(function () {
+        researchUrlEl.value = '';
+        researchNoteEl.value = '';
+        researchPendingShots = [];
+        researchShotCountEl.textContent = '';
+        toast('已加入待研究,17:00 會分析');
+        loadResearch();
+      })
+      .catch(function (err) { toast('加入失敗:' + err.message); }) // 輸入內容保留,可以再按一次
+      .then(function () {
+        researchSubmitBtn.disabled = false;
+        researchSubmitBtn.textContent = '加入';
+      });
+  });
+
+  // 補截圖:同一個隱藏的檔案選擇器,記住是哪一筆
+  document.getElementById('researchAddShotInput').addEventListener('change', function (e) {
+    var files = e.target.files;
+    var id = researchAddShotTarget;
+    e.target.value = '';
+    if (!files || !files.length || !id) return;
+    toast('上傳截圖中…');
+    shrinkAll(files)
+      .then(function (shots) {
+        return postResearch({ action: 'addResearchScreenshots', id: id, screenshots: shots, clientId: newClientId() });
+      })
+      .then(function () { toast('已補上截圖,下次分析會一起看'); loadResearch(); })
+      .catch(function (err) { toast('補截圖失敗:' + err.message); });
+  });
+
+  function setResearchStatus(id, status) {
+    postResearch({ action: 'setResearchStatus', id: id, status: status })
+      .then(function () {
+        researchItems.forEach(function (it) { if (it.id === id) it.status = status; });
+        renderResearch();
+      })
+      .catch(function (err) { toast('更新失敗:' + err.message); });
+  }
+
+  function loadResearch() {
+    researchListEl.innerHTML = '<li class="empty">讀取中…</li>';
+    var url = settings.gasUrl + '?action=researchList&passKey=' + encodeURIComponent(settings.passKey) +
+      (researchFilter === 'all' ? '&includeClosed=1' : '');
+    fetch(url)
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.ok) throw new Error(data.error || '讀取失敗');
+        researchItems = data.items || [];
+        renderResearch(data.closedCount);
+      })
+      .catch(function () { researchListEl.innerHTML = '<li class="empty">讀取失敗(離線或後端尚未更新)</li>'; });
+  }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  function safeLink(url, text) {
+    var a = el('a', '', text || url);
+    if (/^https?:\/\//i.test(url)) { a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+    return a;
+  }
+
+  function renderResearch(closedCount) {
+    var items = researchItems.filter(function (it) {
+      if (researchFilter === 'open') return RESEARCH_OPEN.indexOf(it.status) !== -1;
+      if (researchFilter === 'trying') return it.status === '要實驗';
+      return true;
+    });
+    researchListEl.innerHTML = '';
+    if (items.length === 0) {
+      var msg = researchFilter === 'open' ? '沒有待處理的項目 🎉' : '沒有項目';
+      if (researchFilter !== 'all' && closedCount) msg += '(另有 ' + closedCount + ' 筆已略過/完成,在「全部」)';
+      researchListEl.appendChild(el('li', 'empty', msg));
+      return;
+    }
+    items.forEach(function (it) {
+      var a = it.analysis || {};
+      var li = document.createElement('li');
+
+      var head = el('div', 'research-head');
+      head.appendChild(el('span', 'research-title', it.title || it.note || it.url || '(只有截圖)'));
+      if (it.status === '需要截圖') head.appendChild(el('span', 'research-badge need-shot', '需要截圖'));
+      else if (it.status === '待分析') head.appendChild(el('span', 'research-badge', '等待分析'));
+      else if (a.recommendation && RESEARCH_OPEN.indexOf(it.status) !== -1) {
+        head.appendChild(el('span', 'research-badge ' + (RESEARCH_REC_CLASS[a.recommendation] || ''), a.recommendation));
+      } else head.appendChild(el('span', 'research-badge', it.status));
+      li.appendChild(head);
+
+      var meta = el('div', 'research-meta');
+      meta.appendChild(document.createTextNode((it.createdAt || '').slice(0, 10) + (a.kind ? ' · ' + a.kind : '') + ' · '));
+      if (it.url) meta.appendChild(safeLink(it.url, '開啟連結'));
+      it.screenshots.forEach(function (s, i) {
+        meta.appendChild(document.createTextNode(' · '));
+        meta.appendChild(safeLink(s.url, '截圖' + (i + 1)));
+      });
+      li.appendChild(meta);
+
+      if (it.note && it.title) li.appendChild(el('div', 'research-meta', '備註:' + it.note));
+
+      if (it.analysis) {
+        var body = el('div', 'research-body');
+        [['摘要', a.summary], ['能用在', a.usefulFor], ['成本', a.cost], ['理由', a.reason]].forEach(function (pair) {
+          if (!pair[1]) return;
+          body.appendChild(el('span', 'label', pair[0] + ':'));
+          body.appendChild(document.createTextNode(pair[1] + '\n'));
+        });
+        li.appendChild(body);
+        if (a.links && a.links.length) {
+          var links = el('div', 'research-meta', '相關:');
+          a.links.forEach(function (u, i) {
+            if (i) links.appendChild(document.createTextNode(' · '));
+            links.appendChild(safeLink(u));
+          });
+          li.appendChild(links);
+        }
+      }
+      if (it.status === '需要截圖' && a.needsScreenshotReason) {
+        li.appendChild(el('div', 'research-warn', '⚠ ' + a.needsScreenshotReason));
+      }
+      if (it.status === '待分析' && it.analysis) {
+        li.appendChild(el('div', 'research-meta', '有新截圖,下次 17:00 會重新分析'));
+      }
+
+      var actions = el('div', 'research-actions');
+      var shotBtn = el('button', '', '📎 補截圖');
+      shotBtn.type = 'button';
+      shotBtn.addEventListener('click', function () {
+        researchAddShotTarget = it.id;
+        document.getElementById('researchAddShotInput').click();
+      });
+      actions.appendChild(shotBtn);
+      [['要實驗', '🧪 要實驗'], ['略過', '略過'], ['已完成', '✅ 已完成']].forEach(function (pair) {
+        var b = el('button', it.status === pair[0] ? 'on' : '', pair[1]);
+        b.type = 'button';
+        b.addEventListener('click', function () {
+          // 再按一次已選的狀態 = 取消決定,回到待評估
+          setResearchStatus(it.id, it.status === pair[0] ? '待評估' : pair[0]);
+        });
+        actions.appendChild(b);
+      });
+      li.appendChild(actions);
+      researchListEl.appendChild(li);
+    });
+  }
+
   function newClientId() {
     if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
     return 'cid-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
