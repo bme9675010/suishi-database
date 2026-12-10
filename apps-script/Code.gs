@@ -1774,7 +1774,11 @@ const RESEARCH_RECOMMENDATIONS = ['值得試', '觀望', '略過'];
 const RESEARCH_MAX_SHOTS_PER_REQUEST = 6;
 const RESEARCH_MAX_SHOTS_PER_ITEM = 12;
 const RESEARCH_ID_PATTERN = /^\d{8}-\d{6}-[a-z0-9]{4}$/i;
-const RESEARCH_SHOT_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/gif': 'gif' };
+// 附件(截圖與 PDF)都存在 _待研究/截圖 資料夾。PDF 主要是 LINE 傳來的檔案。
+const RESEARCH_SHOT_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/gif': 'gif', 'application/pdf': 'pdf' };
+// 單一附件的 base64 長度上限:約 20 MB 的檔案。Apps Script 一次請求上限約 50 MB,留足餘裕
+const RESEARCH_MAX_FILE_BASE64 = 28 * 1000 * 1000;
+const PDF_BASE64_MAGIC = 'JVBER'; // %PDF 的 base64 開頭
 
 function getResearchFolders(props) {
   const lib = DriveApp.getFolderById(props.getProperty('ROOT_FOLDER_ID'));
@@ -1817,11 +1821,19 @@ function newResearchVersion() {
 }
 
 function saveResearchShots(folders, id, startIndex, shots) {
+  // 先全部檢查完再存,避免存到一半才發現某個檔案不合格,留下沒有對應項目的孤兒檔
+  shots.forEach(function (shot) {
+    if (!shot || !shot.base64Data) throw new Error('附件資料是空的');
+    if (String(shot.base64Data).length > RESEARCH_MAX_FILE_BASE64) throw new Error('檔案太大,單一附件上限約 20 MB');
+    // 宣稱是 PDF 就要真的是 PDF(看檔頭),不能把任意內容存成 .pdf
+    if (shot.mimeType === 'application/pdf' && String(shot.base64Data).replace(/\s+/g, '').indexOf(PDF_BASE64_MAGIC) !== 0) {
+      throw new Error('不是有效的 PDF 檔案');
+    }
+  });
   return shots.map(function (shot, i) {
     const mime = RESEARCH_SHOT_TYPES[shot && shot.mimeType] ? shot.mimeType : 'image/jpeg';
-    if (!shot || !shot.base64Data) throw new Error('截圖資料是空的');
     const name = '待研究_' + id + '_' + (startIndex + i) + '.' + RESEARCH_SHOT_TYPES[mime];
-    const blob = Utilities.newBlob(Utilities.base64Decode(shot.base64Data), mime, name);
+    const blob = Utilities.newBlob(Utilities.base64Decode(String(shot.base64Data).replace(/\s+/g, '')), mime, name);
     const file = folders.shots.createFile(blob);
     return { id: file.getId(), name: name };
   });
@@ -1928,9 +1940,12 @@ function parseResearchInput(body) {
 function addResearchItem(body, props) {
   const input = parseResearchInput(body);
   const url = input.url;
-  const note = input.note;
   let shots = Array.isArray(body.screenshots) ? body.screenshots : [];
   if (body.screenshot) shots = shots.concat(parseShortcutScreenshots(body.screenshot));
+  // 「PDF 丟待研究」捷徑:pdf 是 base64,fileName 是原始檔名(放進備註,AI 分析時看得到)
+  if (body.pdf) shots = shots.concat([{ base64Data: String(body.pdf), mimeType: 'application/pdf' }]);
+  const fileName = String(body.fileName || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+  const note = fileName ? ['附件:' + fileName].concat(input.note ? [input.note] : []).join('\n') : input.note;
   if (shots.length > RESEARCH_MAX_SHOTS_PER_REQUEST) throw new Error('一次最多 ' + RESEARCH_MAX_SHOTS_PER_REQUEST + ' 張截圖');
   if (!url && !note && shots.length === 0) throw new Error('請至少提供連結、備註或截圖其中一項');
 
