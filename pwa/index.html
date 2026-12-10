@@ -542,7 +542,7 @@
   <div class="dialog-body">
     <h3>🔖 待研究</h3>
     <div class="research-form">
-      <input type="url" id="researchUrl" placeholder="貼上連結(FB、Threads、GitHub、新聞、YouTube…)" autocomplete="off">
+      <input type="text" id="researchUrl" placeholder="貼上連結或整段訊息(FB、Threads、LINE、GitHub、新聞…)" autocomplete="off">
       <textarea id="researchNote" placeholder="備註(選填):為什麼有興趣、想拿來做什麼"></textarea>
       <div class="row">
         <button type="button" id="researchPickShots">📎 附截圖</button>
@@ -1838,7 +1838,6 @@
     var url = researchUrlEl.value.trim();
     var note = researchNoteEl.value.trim();
     if (!url && !note && researchPendingShots.length === 0) { toast('請貼連結、寫備註或附截圖'); return; }
-    if (url && !/^https?:\/\//i.test(url)) { toast('連結要 http:// 或 https:// 開頭'); return; }
     researchSubmitBtn.disabled = true;
     researchSubmitBtn.textContent = '上傳中…';
     postResearch({ action: 'addResearch', url: url, note: note, screenshots: researchPendingShots, source: 'App', clientId: newClientId() })

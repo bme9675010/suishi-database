@@ -1870,10 +1870,67 @@ function findResearchRowNumber(sheet, id) {
   return -1;
 }
 
+/**
+ * 從一段文字裡挑出第一個 http/https 網址。LINE、FB 分享時常常是「一段話+網址」,
+ * 甚至網址前後黏著中文標點,所以不能要求整段剛好是網址。
+ */
+function findFirstResearchUrl(text) {
+  const m = String(text || '').match(/https?:\/\/[^\s<>"'「」『』（）【】，。、！？]+/i);
+  if (!m) return '';
+  const url = m[0].replace(/[.,;:!?)\]}'"]+$/, '');
+  return url.length <= 2048 ? url : '';
+}
+
+/**
+ * 捷徑送來的截圖:一段 base64 文字(捷徑的「Base64 編碼」動作輸出)。
+ * 一次分享多張時,捷徑會把多段 base64 用換行接在一起 —— 每段都以 JPEG 開頭(/9j/)才當成多張;
+ * 否則當成一張被自動折行的 base64,把空白全部拿掉再用。
+ */
+function parseShortcutScreenshots(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const parts = raw.split(/\s+/).filter(function (p) { return p; });
+  const chunks = parts.length > 1 && parts.every(function (p) { return p.indexOf('/9j/') === 0; })
+    ? parts : [parts.join('')];
+  return chunks.map(function (c) { return { base64Data: c, mimeType: 'image/jpeg' }; });
+}
+
+/**
+ * 整理新增請求的連結與備註:
+ * - url 欄剛好是網址 → 直接用
+ * - url 欄是一段文字(LINE 訊息、帶說明的分享)→ 挑出第一個網址當連結,整段文字放進備註
+ * - 完全沒有網址的文字 → 整段當備註,讓 AI 分析文字本身
+ * - 截圖分享時沒有連結 → 從剪貼簿挑網址。剪貼簿**只取網址,其他文字一律丟掉**,
+ *   剪貼簿裡可能有不相干、甚至敏感的內容(密碼、地址),不能存進資料庫。
+ */
+function parseResearchInput(body) {
+  const notes = [];
+  let url = '';
+  const raw = String(body.url || '').trim();
+  if (raw) {
+    if (/^https?:\/\/[^\s<>"]+$/i.test(raw)) {
+      url = normalizeResearchUrl(raw);
+    } else {
+      url = findFirstResearchUrl(raw);
+      // 去掉網址之後還有文字才放進備註;只是同一個網址重複幾次就不用
+      const rest = raw.replace(/https?:\/\/[^\s<>"'「」『』（）【】，。、！？]+/gi, '').trim();
+      if (rest) notes.push(raw);
+    }
+  }
+  if (!url && body.clipboardText) {
+    url = findFirstResearchUrl(String(body.clipboardText).slice(0, 5000));
+  }
+  const note = String(body.note || '').trim();
+  if (note) notes.push(note);
+  return { url: url, note: notes.join('\n').slice(0, 2000) };
+}
+
 function addResearchItem(body, props) {
-  const url = normalizeResearchUrl(body.url);
-  const note = String(body.note || '').trim().slice(0, 2000);
-  const shots = Array.isArray(body.screenshots) ? body.screenshots : [];
+  const input = parseResearchInput(body);
+  const url = input.url;
+  const note = input.note;
+  let shots = Array.isArray(body.screenshots) ? body.screenshots : [];
+  if (body.screenshot) shots = shots.concat(parseShortcutScreenshots(body.screenshot));
   if (shots.length > RESEARCH_MAX_SHOTS_PER_REQUEST) throw new Error('一次最多 ' + RESEARCH_MAX_SHOTS_PER_REQUEST + ' 張截圖');
   if (!url && !note && shots.length === 0) throw new Error('請至少提供連結、備註或截圖其中一項');
 
@@ -1890,7 +1947,7 @@ function addResearchItem(body, props) {
   getResearchSheet(props).appendRow(row);
   writeResearchRequest(folders, row, 'new');
   rememberUploadProcessed(body.clientId, props);
-  return { id: id, status: RESEARCH_STATUS.pending };
+  return { id: id, status: RESEARCH_STATUS.pending, url: url, screenshots: savedShots.length };
 }
 
 function addResearchScreenshots(body, props) {

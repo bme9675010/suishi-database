@@ -76,13 +76,84 @@ test('新增時附截圖:存進截圖資料夾,檔名帶項目 id,請求檔列�
   assert.deepStrictEqual(requestJson(ctx, r.id).screenshots, names);
 });
 
-test('連結只接受 http/https:javascript: 網址會被擋下(前端會把連結變成可點的)', () => {
+test('連結只接受 http/https:javascript: 網址絕不會變成連結(前端會把連結變成可點的)', () => {
   const ctx = setup();
   const r = post(ctx, { action: 'addResearch', url: 'javascript:alert(1)' });
 
-  assert.strictEqual(r.ok, false);
-  assert.match(r.error, /連結格式不正確/);
-  assert.strictEqual(ctx.sheet._rows.length, 0);
+  // 現在任何文字都收(LINE 訊息),但只會當成備註文字,連結欄必須是空的
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(ctx.sheet._rows[0][2], '');
+  assert.strictEqual(requestJson(ctx, r.id).url, '');
+});
+
+test('LINE 訊息:一段話夾著網址 → 挑出網址當連結,整段話放進備註', () => {
+  const ctx = setup();
+  const r = post(ctx, { action: 'addResearch', url: '這個工具很好用👉https://github.com/foo/bar。你試試看' });
+
+  const row = ctx.sheet._rows[0];
+  assert.strictEqual(row[2], 'https://github.com/foo/bar', '網址後面黏著的中文句號不能算進網址');
+  assert.match(row[3], /這個工具很好用/);
+  assert.strictEqual(requestJson(ctx, r.id).url, 'https://github.com/foo/bar');
+});
+
+test('網址結尾的英文標點、括號不算進網址', () => {
+  const ctx = setup();
+  post(ctx, { action: 'addResearch', url: '看這篇 (https://example.com/a?b=1).' });
+  assert.strictEqual(ctx.sheet._rows[0][2], 'https://example.com/a?b=1');
+});
+
+test('只有同一個網址重複(捷徑輸入有時是兩份)→ 不當成備註', () => {
+  const ctx = setup();
+  post(ctx, { action: 'addResearch', url: 'https://a.com/x\nhttps://a.com/x' });
+  assert.strictEqual(ctx.sheet._rows[0][2], 'https://a.com/x');
+  assert.strictEqual(ctx.sheet._rows[0][3], '');
+});
+
+test('沒有網址的純文字 → 整段當備註', () => {
+  const ctx = setup();
+  post(ctx, { action: 'addResearch', url: '朋友推薦一個叫 OpenCode 的工具' });
+  assert.strictEqual(ctx.sheet._rows[0][2], '');
+  assert.strictEqual(ctx.sheet._rows[0][3], '朋友推薦一個叫 OpenCode 的工具');
+});
+
+test('截圖分享:連結從剪貼簿挑,剪貼簿裡其他文字一律不存', () => {
+  const ctx = setup();
+  const r = post(ctx, {
+    action: 'addResearch', screenshot: '/9j/AAAA',
+    clipboardText: '我的密碼是 hunter2 https://www.threads.net/@a/post/1 地址:某某路'
+  });
+
+  const row = ctx.sheet._rows[0];
+  assert.strictEqual(row[2], 'https://www.threads.net/@a/post/1');
+  assert.strictEqual(row[3], '', '剪貼簿的其他內容可能是敏感資料,不能存');
+  assert.doesNotMatch(JSON.stringify(requestJson(ctx, r.id)), /hunter2/);
+});
+
+test('截圖分享:剪貼簿沒有網址就只送截圖', () => {
+  const ctx = setup();
+  post(ctx, { action: 'addResearch', screenshot: '/9j/AAAA', clipboardText: '一段沒有網址的文字' });
+  assert.strictEqual(ctx.sheet._rows[0][2], '');
+  assert.strictEqual(ctx.sheet._rows[0][3], '');
+  assert.strictEqual(shotsFolder(ctx)._files.length, 1);
+});
+
+test('分享的內容本身有網址時,不會被剪貼簿的舊網址蓋掉', () => {
+  const ctx = setup();
+  post(ctx, { action: 'addResearch', url: 'https://new.com', clipboardText: 'https://old.com' });
+  assert.strictEqual(ctx.sheet._rows[0][2], 'https://new.com');
+});
+
+test('捷徑一次分享多張截圖:換行分隔、每段都是 JPEG 開頭 → 存成多張', () => {
+  const ctx = setup();
+  const r = post(ctx, { action: 'addResearch', screenshot: '/9j/AAA\n/9j/BBB\n/9j/CCC' });
+  assert.strictEqual(r.screenshots, 3);
+  assert.strictEqual(shotsFolder(ctx)._files.length, 3);
+});
+
+test('單張截圖被折行的 base64 → 合回一張,不會被拆壞', () => {
+  const ctx = setup();
+  const r = post(ctx, { action: 'addResearch', screenshot: '/9j/AAAA\nBBBB\nCCCC' });
+  assert.strictEqual(r.screenshots, 1);
 });
 
 test('連結、備註、截圖都沒有的話不建立', () => {
