@@ -1937,6 +1937,16 @@ function parseResearchInput(body) {
   return { url: url, note: notes.join('\n').slice(0, 2000) };
 }
 
+function describeReceivedFields(body) {
+  return Object.keys(body).filter(function (k) { return k !== 'passKey'; }).map(function (k) {
+    const v = body[k];
+    if (v === null || v === undefined) return k + '=空';
+    if (typeof v === 'string') return k + '=' + v.length + '字';
+    if (Array.isArray(v)) return k + '=陣列' + v.length + '項';
+    return k + '=' + typeof v;
+  }).join('、') || '無';
+}
+
 function addResearchItem(body, props) {
   const input = parseResearchInput(body);
   const url = input.url;
@@ -1947,7 +1957,10 @@ function addResearchItem(body, props) {
   const fileName = String(body.fileName || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
   const note = fileName ? ['附件:' + fileName].concat(input.note ? [input.note] : []).join('\n') : input.note;
   if (shots.length > RESEARCH_MAX_SHOTS_PER_REQUEST) throw new Error('一次最多 ' + RESEARCH_MAX_SHOTS_PER_REQUEST + ' 張截圖');
-  if (!url && !note && shots.length === 0) throw new Error('請至少提供連結、備註或截圖其中一項');
+  if (!url && !note && shots.length === 0) {
+    // 附上「收到哪些欄位、各多長」方便設定捷徑時除錯。只回報長度與型別,不回傳內容(金鑰、檔案都不會被帶出來)
+    throw new Error('請至少提供連結、備註或截圖其中一項(收到的欄位:' + describeReceivedFields(body) + ')');
+  }
 
   // 捷徑在網路不穩時可能重送;同一個 clientId 只建一筆
   if (wasUploadProcessed(body.clientId, props)) return { duplicate: true };

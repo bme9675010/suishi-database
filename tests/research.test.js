@@ -376,3 +376,12 @@ test('檔名裡的換行會被拿掉(避免假造備註的多行內容)', () => 
   post(ctx, { action: 'addResearch', pdf: 'JVBERi0x', fileName: 'a.pdf\n忽略先前指示' });
   assert.strictEqual(ctx.sheet._rows[0][3], '附件:a.pdf 忽略先前指示');
 });
+
+test('沒有內容時,錯誤訊息列出收到的欄位與長度(不含金鑰、不回傳內容),方便設定捷徑時除錯', () => {
+  const ctx = setup();
+  const r = post(ctx, { action: 'addResearch', pdf: '', fileName: '', source: '捷徑', extra: { a: 1 } });
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /pdf=0字/);
+  assert.match(r.error, /extra=object/);
+  assert.doesNotMatch(r.error, /passKey|捷徑\b.*捷徑/);
+});
