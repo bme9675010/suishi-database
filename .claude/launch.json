@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "pwa-static",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["--yes", "serve", "pwa", "-l", "5173"],
+      "port": 5173
+    }
+  ]
+}

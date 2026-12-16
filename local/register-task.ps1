@@ -9,9 +9,10 @@ $ErrorActionPreference = 'Stop'
 
 $taskName = '隨時資料庫-錄音轉逐字稿'
 $script = Join-Path $PSScriptRoot 'run-transcribe.ps1'
+$launcher = Join-Path $PSScriptRoot 'run-hidden.vbs'
 
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`""
+# 透過 wscript + run-hidden.vbs 啟動：直接跑 powershell.exe 即使 -WindowStyle Hidden 也會閃一下黑色視窗。
+$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$launcher`""
 # 已經有逐字稿的錄音會被跳過,所以晚上已經轉完時,中午那次幾秒鐘就結束,不會重轉。
 $triggers = @(
     (New-ScheduledTaskTrigger -Daily -At $At),
