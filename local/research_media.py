@@ -131,23 +131,27 @@ def default_download(url: str, work_dir: Path, max_seconds: float) -> tuple[Path
     return files[0], meta
 
 
+FRAME_PATTERN = "畫面_%02d.jpg"
+
+
 def make_frame_extractor(ffmpeg: str = "ffmpeg") -> FrameExtractor:
+    # 關鍵畫面由 ffmpeg 直接寫到最終資料夾、用最終檔名,Python 不讀、不改名、不刪任何圖片。
+    # 以前是「寫到暫存 → Python 改名複製 → 刪掉原檔」,被公司防毒當成勒索軟體加密檔案,把 python.exe 刪掉(2026-12-22)。
     def extract(video: Path, out_dir: Path, duration: float) -> list[Path]:
         out_dir.mkdir(parents=True, exist_ok=True)
+        target = str(out_dir / FRAME_PATTERN)
         # 先抓「畫面切換」的時間點(換投影片、切到程式碼),最能代表影片在講什麼
         scale = "scale='min(1280,iw)':-2,format=yuvj420p"
         run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"select='gt(scene,0.3)',{scale}", "-fps_mode", "vfr",
-                            "-frames:v", str(MAX_SCENE_FRAMES), "-q:v", "3", str(out_dir / "scene_%02d.jpg")])
-        frames = sorted(out_dir.glob("scene_*.jpg"))
+                            "-frames:v", str(MAX_SCENE_FRAMES), "-q:v", "3", target])
+        frames = sorted(out_dir.glob("畫面_*.jpg"))
         if len(frames) >= 3:
             return frames
-        # 畫面變化很少(例如一直是講者正面),改成平均取樣
-        for f in frames:
-            f.unlink()
+        # 畫面變化很少(例如一直是講者正面),改成平均取樣;同樣檔名,ffmpeg -y 直接覆蓋前面不到 3 張的結果
         fps = EVEN_FRAMES / duration if duration > 0 else 0.1
         run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"fps={fps:.6f},{scale}", "-frames:v", str(EVEN_FRAMES),
-                            "-q:v", "3", str(out_dir / "even_%02d.jpg")])
-        return sorted(out_dir.glob("even_*.jpg"))
+                            "-q:v", "3", target])
+        return sorted(out_dir.glob("畫面_*.jpg"))
     return extract
 
 
@@ -201,17 +205,13 @@ def process_media(jobs: list[MediaJob], transcriber: Any, state: Any, *, max_fai
             segments, tmeta = transcriber.transcribe(video, "", media=True)
             duration = float(meta.get("duration") or tmeta.get("duration") or 0)
             meta["duration"] = duration
+            job.out_dir.mkdir(parents=True, exist_ok=True)
             try:
-                frames = frame_extractor(video, work / "frames", duration)
+                frames = frame_extractor(video, job.out_dir, duration)
             except Exception as exc:  # noqa: BLE001 - 擷取畫面失敗不影響逐字稿
                 log.warning("擷取關鍵畫面失敗,只產生逐字稿:%s", exc)
                 frames = []
-            job.out_dir.mkdir(parents=True, exist_ok=True)
-            names = []
-            for i, f in enumerate(frames, 1):
-                name = f"畫面_{i:02d}.jpg"
-                shutil.copyfile(f, job.out_dir / name)
-                names.append(name)
+            names = [f.name for f in frames]
             # 逐字稿最後寫:它的存在代表「這支影片處理完了」,中途失敗就不會被誤判成已完成
             write_atomically(job.out_dir / TRANSCRIPT_NAME,
                              render_media_transcript(job, meta, segments, names, transcriber.profile,
