@@ -10,6 +10,7 @@ import logging
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,8 +60,8 @@ def fake_frames(count=3, error=None):
             raise error
         out_dir.mkdir(parents=True, exist_ok=True)
         paths = []
-        for i in range(count):
-            p = out_dir / f"scene_{i:02d}.jpg"
+        for i in range(1, count + 1):
+            p = out_dir / f"畫面_{i:02d}.jpg"
             p.write_bytes(b"jpg")
             paths.append(p)
         return paths
@@ -146,6 +147,37 @@ class FindMediaJobsTest(Base):
 
 # ---------------- 處理 ----------------
 
+class FrameExtractorTest(unittest.TestCase):
+    """防毒誤判回歸:關鍵畫面要由 ffmpeg 直接寫到最終資料夾,Python 不能改名、複製或刪除圖片。"""
+
+    def run_extract(self, scene_count):
+        calls = []
+
+        def fake_ffmpeg(ffmpeg, args):
+            target = Path(args[-1])
+            calls.append(target)
+            n = scene_count if len(calls) == 1 else rm.EVEN_FRAMES
+            for i in range(1, n + 1):
+                (target.parent / (target.name % i)).write_bytes(b"jpg")
+
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(rm, "run_ffmpeg", side_effect=fake_ffmpeg), \
+                patch.object(Path, "unlink", side_effect=AssertionError("不可刪除圖片")), \
+                patch.object(rm.shutil, "copyfile", side_effect=AssertionError("不可複製圖片")):
+            out = Path(d) / "媒體"
+            frames = rm.make_frame_extractor()(Path(d) / "v.mp4", out, 60)
+            return [f.name for f in frames], calls, out
+
+    def test_畫面切換夠多_直接用最終檔名(self):
+        names, calls, out = self.run_extract(4)
+        self.assertEqual(names, ["畫面_01.jpg", "畫面_02.jpg", "畫面_03.jpg", "畫面_04.jpg"])
+        self.assertEqual(calls, [out / rm.FRAME_PATTERN])
+
+    def test_畫面切換太少_平均取樣直接覆蓋不刪檔(self):
+        names, calls, out = self.run_extract(1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(names, [f"畫面_{i:02d}.jpg" for i in range(1, rm.EVEN_FRAMES + 1)])
+
 class ProcessMediaTest(Base):
     def test_產生關鍵畫面與逐字稿(self):
         self.add_request("https://youtu.be/abc")
@@ -188,6 +220,17 @@ class ProcessMediaTest(Base):
         self.run_process(fake_downloader(), transcriber=FakeTranscriber(error=RuntimeError("GPU 爆了")))
         self.assertFalse((self.media_dir() / rm.TRANSCRIPT_NAME).exists())
         self.assertEqual(len(rm.find_media_jobs(self.root)), 1)
+
+    def test_擷取器直接拿到最終資料夾(self):
+        seen = []
+
+        def frames(video, out_dir, duration):
+            seen.append(out_dir)
+            return fake_frames()(video, out_dir, duration)
+
+        self.add_request("https://youtu.be/abc")
+        self.run_process(fake_downloader(), frames=frames)
+        self.assertEqual(seen, [self.media_dir()])
 
     def test_擷取畫面失敗_還是要有逐字稿(self):
         self.add_request("https://youtu.be/abc")
