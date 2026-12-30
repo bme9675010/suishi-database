@@ -10,8 +10,8 @@ Drive for desktop 會自己上傳;後端下次「同步 Drive」時會把它登�
 
 設計重點:
 - 冪等:逐字稿已經存在就跳過,所以中斷、重跑、排程重複觸發都安全。
-- 先寫到本機暫存檔,完成後才一次複製到同步資料夾 —— 避免 Drive 把寫到一半的檔案上傳,
-  也避免對帳把半成品登進索引。
+- 同步資料夾的存取交給有期限的子程序。模型只讀已核對大小的本機音檔副本。
+- 逐字稿先暫存，完成後才以正式檔名發布，不覆寫已有的檔案。
 - 優先用 GPU(CUDA float16);GPU 環境有問題時自動退回 CPU,並在紀錄裡寫清楚原因。
 - 同一個檔案連續失敗 MAX_FAILS 次就先放棄,不會每晚卡在同一個壞檔上(用 --retry-failed 重試)。
 
@@ -28,7 +28,6 @@ import datetime as dt
 import json
 import logging
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -38,6 +37,7 @@ from typing import Any, Callable, Iterable
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cloud_io  # noqa: E402
 import research_media  # noqa: E402  同資料夾的模組;工作排程器從別的目錄執行時也要找得到
 # 模型、venv、紀錄檔放這裡。刻意不用 %LOCALAPPDATA%:Claude 桌面版這類封裝 App 寫進 AppData 的檔案
 # 會被 Windows 重導到 App 自己的沙箱資料夾,工作排程器執行時就找不到了。
@@ -51,6 +51,10 @@ MAX_FAILS = 3
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "library_root": r"G:\我的雲端硬碟\隨時資料庫",
+    "drive_scan_timeout_seconds": cloud_io.SCAN_TIMEOUT,
+    "drive_read_timeout_seconds": cloud_io.COPY_TIMEOUT,
+    "drive_write_timeout_seconds": cloud_io.WRITE_TIMEOUT,
+    "audio_max_bytes": cloud_io.MAX_AUDIO_BYTES,
     "model": "large-v3-turbo",
     # 鎖定模型版本:不鎖的話,上游模型庫一更新,這台電腦跑的模型就會在沒人察覺的情況下換掉
     # (準確度可能變、也是供應鏈風險)。換模型時這裡要一起改成新模型的 commit,或留空字串用最新版。
@@ -105,6 +109,9 @@ class FailureState:
     def fails(self, key: str) -> int:
         return int(self.data.get(key, {}).get("fails", 0))
 
+    def last_error(self, key: str) -> str:
+        return str(self.data.get(key, {}).get("last_error", ""))
+
     def record_failure(self, key: str, error: str) -> None:
         entry = self.data.setdefault(key, {"fails": 0})
         entry["fails"] = entry.get("fails", 0) + 1
@@ -116,9 +123,24 @@ class FailureState:
         if self.data.pop(key, None) is not None:
             self.save()
 
+    def frame_progress(self, key: str) -> dict[str, Any] | None:
+        return self.data.get(key, {}).get("frames")
+
+    def save_frame_progress(self, key: str, phase: str, start: int, excluded: set[str],
+                            error: str | None = None) -> None:
+        entry = self.data.setdefault(key, {})
+        entry["frames"] = {"phase": phase, "start": start, "excluded": sorted(excluded)}
+        if error is None:
+            self.save()
+        else:
+            self.record_failure(key, error)
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 中斷寫入時，上一份狀態仍可供下次排程讀取。
+        pending = self.path.with_name(self.path.name + ".tmp")
+        pending.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        pending.replace(self.path)
 
 
 class RunLock:
@@ -173,9 +195,27 @@ def course_name_for(audio: Path) -> str:
     return ""
 
 
+def _scan_jobs(root: Path, timeout: float, *, include_media: bool = False
+               ) -> tuple[list[Job], list[research_media.MediaJob]]:
+    recordings, media = cloud_io.run("scan", f"掃描資料庫 {root} ", timeout, root, include_media)
+    return ([Job(Path(audio), Path(transcript), course) for audio, transcript, course in recordings],
+            [research_media.MediaJob(item_id, url, Path(out_dir)) for item_id, url, out_dir in media])
+
+
 def find_jobs(root: Path) -> list[Job]:
+    try:
+        return _scan_jobs(root.absolute(), cloud_io.SCAN_TIMEOUT)[0]
+    except cloud_io.LibraryMissing:
+        return []
+
+
+def _find_jobs(root: Path) -> list[Job]:
+    """由掃描子程序呼叫。"""
+    def raise_scan_error(error: OSError) -> None:
+        raise error
+
     jobs: list[Job] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_scan_error):
         # 收件夾裡是還沒歸檔的原始檔,不處理;歸檔後自然會出現在課程的錄音資料夾裡
         # 底線開頭是系統資料夾(_收件夾、_待研究…),不是課程
         dirnames[:] = [d for d in dirnames if d != INBOX_FOLDER and not d.startswith((".", "_"))]
@@ -346,16 +386,12 @@ def render_transcript(job: Job, segments: list[dict[str, Any]], meta: dict[str, 
     return "\n".join(lines) + "\n"
 
 
-def write_atomically(target: Path, content: str) -> None:
-    """先寫本機暫存檔再一次複製過去,同步資料夾裡永遠不會出現寫到一半的逐字稿。"""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(suffix=".txt", prefix="suishi-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
-        shutil.copyfile(tmp, target)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+def write_atomically(target: Path, content: str, *, timeout: float = cloud_io.WRITE_TIMEOUT) -> bool:
+    """用本機暫存檔準備完整內容，再由子程序發布。"""
+    with tempfile.TemporaryDirectory(prefix="suishi-text-", ignore_cleanup_errors=True) as tmp:
+        source = Path(tmp) / "transcript.txt"
+        source.write_text(content, encoding="utf-8", newline="\n")
+        return cloud_io.publish(source, target.absolute(), timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -367,11 +403,13 @@ class RunResult:
     done: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    drive_timed_out: bool = False
 
 
 def process(jobs: Iterable[Job], transcriber: Transcriber, state: FailureState,
             retry_failed: bool = False) -> RunResult:
     result = RunResult()
+    config = transcriber.config
     for job in jobs:
         key = str(job.audio)
         if not retry_failed and state.fails(key) >= MAX_FAILS:
@@ -381,16 +419,34 @@ def process(jobs: Iterable[Job], transcriber: Transcriber, state: FailureState,
         log.info("轉錄中:%s", job.audio)
         started = time.monotonic()
         try:
-            segments, meta = transcriber.transcribe(job.audio, job.course)
+            with tempfile.TemporaryDirectory(prefix="suishi-audio-", ignore_cleanup_errors=True) as tmp:
+                local_audio = Path(tmp) / job.audio.name
+                cloud_io.stage_audio(job.audio.absolute(), local_audio,
+                                     timeout=float(config["drive_read_timeout_seconds"]),
+                                     max_bytes=int(config["audio_max_bytes"]))
+                segments, meta = transcriber.transcribe(local_audio, job.course)
             elapsed = time.monotonic() - started
-            write_atomically(job.transcript,
-                             render_transcript(job, segments, meta, transcriber.profile, elapsed))
+            published = write_atomically(
+                job.transcript, render_transcript(job, segments, meta, transcriber.profile, elapsed),
+                timeout=float(config["drive_write_timeout_seconds"]),
+            )
+        except cloud_io.CloudIOError as exc:
+            log.warning("%s。這次先略過 %s，下次排程會再檢查。", exc, job.audio.name)
+            result.skipped.append(key)
+            if isinstance(exc, cloud_io.CloudTimeout):
+                result.drive_timed_out = True
+                break
+            continue
         except Exception as exc:  # noqa: BLE001 - 單一檔案失敗不影響其他檔案
             log.exception("轉錄失敗:%s", job.audio.name)
             state.record_failure(key, f"{type(exc).__name__}: {exc}")
             result.failed.append(key)
             continue
         state.clear(key)
+        if not published:
+            log.info("逐字稿已存在，保留原檔：%s", job.transcript)
+            result.skipped.append(key)
+            continue
         speed = meta["duration"] / elapsed if elapsed > 0 else 0
         log.info("完成:%s(錄音 %s,耗時 %s,%.1f 倍速)",
                  job.transcript.name, fmt_ts(meta["duration"]), fmt_ts(elapsed), speed)
@@ -423,18 +479,27 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")  # 工作排程器的主控台編碼常常不是 UTF-8
     log_file = setup_logging()
     config = load_config(args.config)
-    root = Path(config["library_root"])
+    root = Path(config["library_root"]).absolute()
+    scan_timeout = float(config["drive_scan_timeout_seconds"])
 
     media_jobs: list[research_media.MediaJob] = []
-    if args.file:
-        audio = args.file.resolve()
-        jobs = [Job(audio, transcript_path_for(audio), course_name_for(audio))]
-    else:
-        if not root.is_dir():
-            log.error("找不到資料庫資料夾 %s —— Google 雲端硬碟(Drive for desktop)有沒有開著、登入了嗎?", root)
-            return 2
-        jobs = find_jobs(root)
-        media_jobs = research_media.find_media_jobs(root)
+    try:
+        if args.file:
+            audio = Path(os.path.abspath(args.file))
+            target = transcript_path_for(audio)
+            pending = cloud_io.run("inspect", f"檢查錄音 {audio.name} ", scan_timeout, audio, target)
+            if pending is None:
+                log.error("找不到指定的錄音檔：%s", audio)
+                return 1
+            jobs = [Job(audio, target, course_name_for(audio))] if pending else []
+        else:
+            jobs, media_jobs = _scan_jobs(root, scan_timeout, include_media=True)
+    except cloud_io.LibraryMissing as exc:
+        log.error("%s", exc)
+        return 2
+    except cloud_io.CloudIOError as exc:
+        log.warning("%s。這次先結束，下次排程會再檢查。", exc)
+        return 0
     if args.limit:
         jobs = jobs[: args.limit]
 
@@ -448,16 +513,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if config["device"] != "cpu":
         register_cuda_dlls()
-    state = FailureState(DATA_DIR / "failures.json")
     with RunLock(DATA_DIR / "run.lock"):
+        state = FailureState(DATA_DIR / "failures.json")
         transcriber = Transcriber(config)  # 模型在第一次轉錄時才載入,沒工作就不佔 GPU
         result = process(jobs, transcriber, state, args.retry_failed)
-        media_done, media_failed = research_media.process_media(
-            media_jobs, transcriber, state, max_fails=MAX_FAILS, write_atomically=write_atomically,
-            fmt_ts=fmt_ts, to_traditional=to_traditional,
-            max_seconds=float(config["media_max_hours"]) * 3600,
-            frame_extractor=research_media.make_frame_extractor(config["ffmpeg_path"]),
-            retry_failed=args.retry_failed)
+        media_done, media_failed = [], []
+        if not result.drive_timed_out:
+            write_timeout = float(config["drive_write_timeout_seconds"])
+            media_done, media_failed = research_media.process_media(
+                media_jobs, transcriber, state, max_fails=MAX_FAILS,
+                write_atomically=lambda target, content: write_atomically(target, content, timeout=write_timeout),
+                fmt_ts=fmt_ts, to_traditional=to_traditional,
+                max_seconds=float(config["media_max_hours"]) * 3600,
+                frame_extractor=research_media.make_frame_extractor(
+                    config["ffmpeg_path"],
+                    directory_timeout=write_timeout,
+                ),
+                retry_failed=args.retry_failed)
 
     log.info("結束:錄音完成 %d、失敗 %d、略過 %d;影片完成 %d、失敗 %d。紀錄檔:%s",
              len(result.done), len(result.failed), len(result.skipped), len(media_done), len(media_failed), log_file)

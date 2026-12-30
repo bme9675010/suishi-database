@@ -5,11 +5,16 @@ local/transcribe.py 的回歸測試。只用標準函式庫,用假的 Whisper �
 """
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import transcribe as t  # noqa: E402
@@ -276,6 +281,236 @@ class RunLockTest(unittest.TestCase):
             os.utime(path, (old, old))
             with t.RunLock(path):
                 pass
+
+
+class DriveTimeoutTest(LibraryTestCase):
+    def test_子程序殺掉後仍未結束_暫存清理不掩蓋逾時(self):
+        cloud = t.cloud_io
+        audio = self.add("A課/2026/07/錄音/x.m4a")
+        original_rmtree = shutil.rmtree
+
+        def locked_rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith("suishi-"):
+                handler = kwargs.get("onexc") or kwargs["onerror"]
+                error = PermissionError("模擬 Windows 檔案仍被占用")
+                handler(shutil.rmtree, path, error if "onexc" in kwargs else (type(error), error, None))
+                return
+            return original_rmtree(path, *args, **kwargs)
+
+        with patch.object(tempfile, "tempdir", self._tmp.name), \
+                patch.object(cloud.subprocess, "Popen") as popen, \
+                patch.object(shutil, "rmtree", side_effect=locked_rmtree):
+            worker = popen.return_value
+            worker.pid = 123
+            worker.wait.side_effect = subprocess.TimeoutExpired("worker", 1)
+            result, _ = self.run_one(audio, FakeModel())
+            self.assertTrue(result.drive_timed_out)
+            self.assertEqual(result.skipped, [str(audio)])
+            self.assertEqual(result.failed, [])
+            worker.kill.assert_called_once()
+            self.assertEqual(worker.wait.call_count, 2)
+            self.assertNotIn("cwd", popen.call_args.kwargs)
+            worker.reset_mock()
+            with self.assertRaises(cloud.CloudTimeout):
+                t.write_atomically(self.root / "逐字稿.txt", "測試內容")
+            worker.kill.assert_called_once()
+            self.assertEqual(worker.wait.call_count, 2)
+
+    def test_異常子程序只回傳安全的錯誤摘要(self):
+        cloud = t.cloud_io
+        program = 'raise ValueError("token=example-secret\\n完整筆記內容")'
+        with patch.object(cloud, "_command", return_value=[sys.executable, "-c", program]):
+            with self.assertRaises(cloud.CloudIOError) as raised:
+                cloud.run("inspect", "檢查 ", 10)
+        message = str(raised.exception)
+        self.assertIn("<string>:1", message)
+        self.assertIn("ValueError", message)
+        self.assertNotIn("example-secret", message)
+        self.assertNotIn("完整筆記內容", message)
+
+    def test_指定不存在的錄音回傳一(self):
+        audio = self.root / "missing.m4a"
+        target = t.transcript_path_for(audio)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cfg = self.root / "test-config.json"
+        cfg.write_text(json.dumps({"library_root": str(self.root)}), encoding="utf-8")
+        with patch.object(t, "setup_logging", return_value=cfg):
+            self.assertEqual(t.main(["--config", str(cfg), "--file", str(audio)]), 1)
+            target.write_text("已有逐字稿", encoding="utf-8")
+            self.assertEqual(t.main(["--config", str(cfg), "--file", str(audio)]), 1)
+
+    def stall_worker(self, operation, script):
+        # 在真實子程序內模擬卡住；父程序仍走正式的啟動、等待、中止與清理。
+        cloud = t.cloud_io
+        real_command = cloud._command
+        worker_popen = subprocess.Popen
+        workers = []
+        marker = Path(self._tmp.name) / "worker-started.json"
+
+        def command(op, result, args):
+            if op != operation:
+                return real_command(op, result, args)
+            program = (
+                "import json, os, shutil, sys, time\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv.pop(1))\n"
+                "import cloud_io\n"
+                "marker = Path(sys.argv.pop(1))\n"
+                "def stall():\n"
+                "    marker.write_text(json.dumps(sys.argv[3:]), encoding='utf-8')\n"
+                "    time.sleep(60)\n"
+                + script + "\ncloud_io._worker(*sys.argv[1:])"
+            )
+            return [sys.executable, "-c", program, str(t.HERE), str(marker),
+                    str(result), op, *map(str, args)]
+
+        def popen(*args, **kwargs):
+            worker = worker_popen(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        self.enterContext(patch.object(cloud, "_command", side_effect=command))
+        self.enterContext(patch.object(cloud.subprocess, "Popen", side_effect=popen))
+        return marker, workers
+
+    def check_stopped(self, marker, workers, started):
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(marker.is_file(), "必須走到子程序裡模擬的卡住點")
+        self.assertTrue(workers)
+        self.assertTrue(all(worker.poll() is not None for worker in workers))
+        return json.loads(marker.read_text(encoding="utf-8"))
+
+    def test_列目錄卡住時排程正常結束(self):
+        marker, workers = self.stall_worker("scan", "os.walk = lambda *a, **kw: stall()")
+        cfg = Path(self._tmp.name) / "test-config.json"
+        cfg.write_text(json.dumps({"library_root": str(self.root), "drive_scan_timeout_seconds": 1.5}),
+                       encoding="utf-8")
+        started = time.monotonic()
+        with patch.object(t, "setup_logging", return_value=cfg), self.assertLogs(t.log, level="WARNING") as logs:
+            self.assertEqual(t.main(["--config", str(cfg)]), 0)
+        self.assertIn("下次排程", "\n".join(logs.output))
+        self.check_stopped(marker, workers, started)
+
+    def test_單檔檢查卡住時也有上限(self):
+        audio = self.add("A課/2026/07/錄音/x.m4a")
+        marker, workers = self.stall_worker("inspect", "Path.lstat = lambda self: stall()")
+        cfg = Path(self._tmp.name) / "test-config.json"
+        cfg.write_text(json.dumps({"library_root": str(self.root), "drive_scan_timeout_seconds": 1.5}),
+                       encoding="utf-8")
+        started = time.monotonic()
+        with patch.object(t, "setup_logging", return_value=cfg), self.assertLogs(t.log, level="WARNING"):
+            self.assertEqual(t.main(["--config", str(cfg), "--file", str(audio)]), 0)
+        self.check_stopped(marker, workers, started)
+
+    def run_one(self, audio, model, **overrides):
+        state = t.FailureState(Path(self._tmp.name) / "failures.json")
+        lock = state.path.with_name("run.lock")
+        job = t.Job(audio, t.transcript_path_for(audio), "A課")
+        transcriber = t.Transcriber(config(**overrides), factory=make_factory([model]))
+        with t.RunLock(lock):
+            result = t.process([job], transcriber, state)
+        self.assertEqual(state.fails(str(audio)), 0)
+        self.assertFalse(lock.exists())
+        return result, job.transcript
+
+    def test_讀取卡住會中止子程序並清除本機副本(self):
+        audio = self.add("A課/2026/07/錄音/x.m4a", b"complete audio")
+        marker, workers = self.stall_worker(
+            "copy_audio",
+            "def copy_audio(source, local, limit):\n"
+            "    with open(source, 'rb') as reader, open(local, 'xb') as writer:\n"
+            "        writer.write(reader.read(1))\n"
+            "        writer.flush()\n"
+            "        stall()\n"
+            "cloud_io._copy_audio = copy_audio",
+        )
+        model = FakeModel()
+        started = time.monotonic()
+        result, transcript = self.run_one(audio, model, drive_read_timeout_seconds=1.5)
+        _, local, _ = self.check_stopped(marker, workers, started)
+        self.assertEqual(result.skipped, [str(audio)])
+        self.assertTrue(result.drive_timed_out)
+        self.assertEqual(model.calls, [])
+        self.assertFalse(Path(local).parent.exists())
+        self.assertFalse(transcript.exists())
+        self.assertEqual(audio.read_bytes(), b"complete audio")
+
+    def test_寫入卡住會清掉暫存_不產生半個逐字稿(self):
+        audio = self.add("A課/2026/07/錄音/x.m4a")
+        marker, workers = self.stall_worker(
+            "publish",
+            "def copy(reader, writer, length):\n"
+            "    writer.write(reader.read(1))\n"
+            "    writer.flush()\n"
+            "    stall()\n"
+            "shutil.copyfileobj = copy",
+        )
+        model = FakeModel()
+        started = time.monotonic()
+        result, transcript = self.run_one(audio, model, drive_write_timeout_seconds=1.5)
+        source, target, stage, _ = self.check_stopped(marker, workers, started)
+        self.assertEqual(result.skipped, [str(audio)])
+        self.assertTrue(result.drive_timed_out)
+        self.assertEqual(Path(target), transcript)
+        self.assertFalse(transcript.exists())
+        self.assertFalse(Path(stage).exists())
+        self.assertFalse(Path(source).parent.exists())
+        self.assertFalse(Path(model.calls[0][0]).parent.exists())
+
+    def test_正常只讀核對完成的本機音檔_寫完清除所有暫存(self):
+        audio = self.add("A課/2026/07/錄音/x.m4a", b"complete audio")
+
+        class LocalOnlyModel(FakeModel):
+            def transcribe(self, path, **kw):
+                local = Path(path)
+                if local == audio or local.read_bytes() != b"complete audio":
+                    raise ValueError("模型需要完整的本機音檔")
+                return super().transcribe(path, **kw)
+
+        model = LocalOnlyModel()
+        result, target = self.run_one(audio, model)
+        self.assertEqual(result.done, [str(audio)])
+        self.assertIn("大家好", target.read_text(encoding="utf-8"))
+        self.assertFalse(Path(model.calls[0][0]).parent.exists())
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        self.assertFalse(t.write_atomically(target, "新內容"))
+        self.assertIn("大家好", target.read_text(encoding="utf-8"))
+
+    def test_大於上限的錄音不會交給模型(self):
+        audio = self.add("A課/2026/07/錄音/x.m4a", b"too large")
+        model = FakeModel()
+        result, target = self.run_one(audio, model, audio_max_bytes=1)
+        self.assertEqual(result.skipped, [str(audio)])
+        self.assertEqual(model.calls, [])
+        self.assertFalse(target.exists())
+
+    def test_逐字稿在發布前被其他程序建立時保留原檔(self):
+        cloud = t.cloud_io
+        real_command = cloud._command
+        target = self.root / "逐字稿.txt"
+
+        def command(operation, result, args):
+            if operation != "publish":
+                return real_command(operation, result, args)
+            program = (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv.pop(1))\n"
+                "import cloud_io\n"
+                "publish_name = 'rename' if os.name == 'nt' else 'link'\n"
+                "publish = getattr(os, publish_name)\n"
+                "def race(stage, target):\n"
+                "    Path(target).write_bytes(b'other writer')\n"
+                "    publish(stage, target)\n"
+                "setattr(os, publish_name, race)\n"
+                "cloud_io._worker(*sys.argv[1:])"
+            )
+            return [sys.executable, "-c", program, str(t.HERE), str(result), operation, *map(str, args)]
+
+        with patch.object(cloud, "_command", side_effect=command):
+            self.assertFalse(t.write_atomically(target, "新逐字稿"))
+        self.assertEqual(target.read_bytes(), b"other writer")
+        self.assertEqual(list(self.root.iterdir()), [target])
 
 
 class FormatTest(unittest.TestCase):
