@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from cloud_io import CloudIOError, CloudTimeout
+
 log = logging.getLogger("transcribe")
 
 RESEARCH_FOLDER = "_待研究"
@@ -134,7 +136,8 @@ def default_download(url: str, work_dir: Path, max_seconds: float) -> tuple[Path
 FRAME_PATTERN = "畫面_%02d.jpg"
 
 
-def make_frame_extractor(ffmpeg: str = "ffmpeg") -> FrameExtractor:
+def make_frame_extractor(ffmpeg: str = "ffmpeg", *,
+                         publish: Callable[[Path, Path], bool] | None = None) -> FrameExtractor:
     # 關鍵畫面由 ffmpeg 直接寫到最終資料夾、用最終檔名,Python 不讀、不改名、不刪任何圖片。
     # 以前是「寫到暫存 → Python 改名複製 → 刪掉原檔」,被公司防毒當成勒索軟體加密檔案,把 python.exe 刪掉(2026-12-22)。
     def extract(video: Path, out_dir: Path, duration: float) -> list[Path]:
@@ -152,7 +155,19 @@ def make_frame_extractor(ffmpeg: str = "ffmpeg") -> FrameExtractor:
         run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"fps={fps:.6f},{scale}", "-frames:v", str(EVEN_FRAMES),
                             "-q:v", "3", target])
         return sorted(out_dir.glob("畫面_*.jpg"))
-    return extract
+    if publish is None:
+        return extract
+
+    def extract_and_publish(video: Path, out_dir: Path, duration: float) -> list[Path]:
+        # 排程的 ffmpeg 只寫本機。同步資料夾由有期限、且不覆寫原圖的子程序存取。
+        with tempfile.TemporaryDirectory(prefix="suishi-frames-") as tmp:
+            frames = []
+            for local in extract(video, Path(tmp), duration):
+                target = out_dir / local.name
+                publish(local, target)
+                frames.append(target)
+            return frames
+    return extract_and_publish
 
 
 def run_ffmpeg(ffmpeg: str, args: list[str]) -> None:
@@ -186,7 +201,7 @@ def render_media_transcript(job: MediaJob, meta: dict[str, Any], segments: list[
 
 
 def process_media(jobs: list[MediaJob], transcriber: Any, state: Any, *, max_fails: int,
-                  write_atomically: Callable[[Path, str], None], fmt_ts: Callable[[float], str],
+                  write_atomically: Callable[[Path, str], bool], fmt_ts: Callable[[float], str],
                   to_traditional: Callable[[str], str], max_seconds: float,
                   downloader: Downloader = default_download,
                   frame_extractor: FrameExtractor | None = None,
@@ -205,9 +220,10 @@ def process_media(jobs: list[MediaJob], transcriber: Any, state: Any, *, max_fai
             segments, tmeta = transcriber.transcribe(video, "", media=True)
             duration = float(meta.get("duration") or tmeta.get("duration") or 0)
             meta["duration"] = duration
-            job.out_dir.mkdir(parents=True, exist_ok=True)
             try:
                 frames = frame_extractor(video, job.out_dir, duration)
+            except CloudIOError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 擷取畫面失敗不影響逐字稿
                 log.warning("擷取關鍵畫面失敗,只產生逐字稿:%s", exc)
                 frames = []
@@ -217,21 +233,35 @@ def process_media(jobs: list[MediaJob], transcriber: Any, state: Any, *, max_fai
                              render_media_transcript(job, meta, segments, names, transcriber.profile,
                                                      fmt_ts, to_traditional))
         except MediaUnavailable as exc:
-            log.info("影片無法處理(不重試):%s", exc)
-            write_atomically(job.out_dir / UNAVAILABLE_NAME, f"{exc}\n")
+            unavailable = f"{exc}\n"
+            failure = None
+        except CloudIOError as exc:
+            log.warning("%s。這次先略過影片，下次排程會再檢查。", exc)
+            if isinstance(exc, CloudTimeout):
+                break
             continue
         except Exception as exc:  # noqa: BLE001 - 單一影片失敗不影響其他
             log.exception("待研究影片處理失敗:%s", job.url)
-            state.record_failure(key, f"{type(exc).__name__}: {exc}")
-            if state.fails(key) >= max_fails:
-                # 重試到上限還是不行,也要讓 Claude 知道,不然這筆會一直等不到影片內容
-                write_atomically(job.out_dir / UNAVAILABLE_NAME,
-                                 f"連續 {max_fails} 次處理失敗,最後的錯誤:{type(exc).__name__}: {str(exc)[:200]}\n")
-            failed.append(key)
+            failure = f"{type(exc).__name__}: {exc}"
+            unavailable = (f"連續 {max_fails} 次處理失敗,最後的錯誤:{failure[:200]}\n"
+                           if state.fails(key) + 1 >= max_fails else "")
+        else:
+            state.clear(key)
+            log.info("完成待研究影片:%s(%d 張關鍵畫面)", job.item_id, len(names))
+            done.append(key)
             continue
         finally:
             shutil.rmtree(work, ignore_errors=True)
-        state.clear(key)
-        log.info("完成待研究影片:%s(%d 張關鍵畫面)", job.item_id, len(names))
-        done.append(key)
+        if unavailable:
+            try:
+                write_atomically(job.out_dir / UNAVAILABLE_NAME, unavailable)
+            except CloudIOError as exc:
+                log.warning("%s。這次先略過影片，下次排程會再檢查。", exc)
+                if isinstance(exc, CloudTimeout):
+                    break
+                continue
+            log.info("影片無法處理(不重試):%s", unavailable.strip())
+        if failure is not None:
+            state.record_failure(key, failure)
+            failed.append(key)
     return done, failed

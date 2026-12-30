@@ -179,6 +179,29 @@ class FrameExtractorTest(unittest.TestCase):
         self.assertEqual(names, [f"畫面_{i:02d}.jpg" for i in range(1, rm.EVEN_FRAMES + 1)])
 
 class ProcessMediaTest(Base):
+    def test_排程版擷取器用本機畫面發布且保留既有原圖(self):
+        out = self.media_dir()
+        out.mkdir(parents=True)
+        existing = out / "畫面_01.jpg"
+        existing.write_bytes(b"existing image")
+        outputs = []
+
+        def fake_ffmpeg(ffmpeg, args):
+            template = Path(args[-1])
+            outputs.append(template.parent)
+            for index in range(1, 4):
+                (template.parent / (template.name % index)).write_bytes(b"new image")
+
+        with patch.object(rm, "run_ffmpeg", side_effect=fake_ffmpeg):
+            extract = rm.make_frame_extractor(publish=t.cloud_io.publish)
+            frames = extract(Path("local.mp4"), out, 60)
+
+        self.assertEqual(frames, [out / f"畫面_{index:02d}.jpg" for index in range(1, 4)])
+        self.assertEqual(existing.read_bytes(), b"existing image")
+        self.assertEqual(frames[1].read_bytes(), b"new image")
+        self.assertEqual(list(out.glob("*.part")), [])
+        self.assertTrue(all(path != out and not path.exists() for path in outputs))
+
     def test_產生關鍵畫面與逐字稿(self):
         self.add_request("https://youtu.be/abc")
         done, failed = self.run_process(fake_downloader())
