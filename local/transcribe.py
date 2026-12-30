@@ -109,6 +109,9 @@ class FailureState:
     def fails(self, key: str) -> int:
         return int(self.data.get(key, {}).get("fails", 0))
 
+    def last_error(self, key: str) -> str:
+        return str(self.data.get(key, {}).get("last_error", ""))
+
     def record_failure(self, key: str, error: str) -> None:
         entry = self.data.setdefault(key, {"fails": 0})
         entry["fails"] = entry.get("fails", 0) + 1
@@ -120,9 +123,24 @@ class FailureState:
         if self.data.pop(key, None) is not None:
             self.save()
 
+    def frame_progress(self, key: str) -> dict[str, Any] | None:
+        return self.data.get(key, {}).get("frames")
+
+    def save_frame_progress(self, key: str, phase: str, start: int, excluded: set[str],
+                            error: str | None = None) -> None:
+        entry = self.data.setdefault(key, {})
+        entry["frames"] = {"phase": phase, "start": start, "excluded": sorted(excluded)}
+        if error is None:
+            self.save()
+        else:
+            self.record_failure(key, error)
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 中斷寫入時，上一份狀態仍可供下次排程讀取。
+        pending = self.path.with_name(self.path.name + ".tmp")
+        pending.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        pending.replace(self.path)
 
 
 class RunLock:
@@ -495,8 +513,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if config["device"] != "cpu":
         register_cuda_dlls()
-    state = FailureState(DATA_DIR / "failures.json")
     with RunLock(DATA_DIR / "run.lock"):
+        state = FailureState(DATA_DIR / "failures.json")
         transcriber = Transcriber(config)  # 模型在第一次轉錄時才載入,沒工作就不佔 GPU
         result = process(jobs, transcriber, state, args.retry_failed)
         media_done, media_failed = [], []

@@ -56,7 +56,7 @@ def fake_downloader(meta=None, error=None):
 
 
 def fake_frames(count=3, error=None):
-    def extract(video, out_dir, duration):
+    def extract(video, out_dir, duration, state, key, max_fails):
         if error:
             raise error
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -65,7 +65,7 @@ def fake_frames(count=3, error=None):
             p = out_dir / f"畫面_{i:02d}.jpg"
             p.write_bytes(b"jpg")
             paths.append(p)
-        return paths
+        return paths, False
     return extract
 
 
@@ -159,6 +159,10 @@ class FrameExtractorTest(unittest.TestCase):
             calls.append(target)
             start = int(args[args.index("-start_number") + 1]) if "-start_number" in args else 1
             n = scene_count if len(calls) == 1 else int(args[args.index("-frames:v") + 1])
+            if len(calls) == 2:
+                remaining = rm.EVEN_FRAMES - scene_count
+                self.assertEqual(n, remaining)
+                self.assertEqual(args[args.index("-vf") + 1].split(",")[0], f"fps={remaining / 60:.6f}")
             for i in range(start, start + n):
                 with (target.parent / (target.name % i)).open("xb") as frame:
                     frame.write(b"jpg")
@@ -168,7 +172,9 @@ class FrameExtractorTest(unittest.TestCase):
                 patch.object(Path, "unlink", side_effect=AssertionError("不可刪除圖片")), \
                 patch.object(rm.shutil, "copyfile", side_effect=AssertionError("不可複製圖片")):
             out = Path(d) / "媒體"
-            frames = rm.make_frame_extractor()(Path(d) / "v.mp4", out, 60)
+            state = t.FailureState(Path(d) / "failures.json")
+            frames, incomplete = rm.make_frame_extractor()(Path(d) / "v.mp4", out, 60, state, ID, t.MAX_FAILS)
+            self.assertFalse(incomplete)
             return [f.name for f in frames], calls, out
 
     def test_畫面切換夠多_直接用最終檔名(self):
@@ -183,6 +189,107 @@ class FrameExtractorTest(unittest.TestCase):
 
 
 class ProcessMediaTest(Base):
+    def test_中斷後重新載入狀態並續拍_壞圖保留但不列入逐字稿(self):
+        url = "https://youtu.be/abc"
+        self.add_request(url)
+        out = self.media_dir()
+
+        def interrupted(ffmpeg, args):
+            (out / "畫面_01.jpg").write_bytes(b"jpg")
+            (out / "畫面_02.jpg").touch()
+            raise KeyboardInterrupt()
+
+        with patch.object(rm, "run_ffmpeg", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_process(fake_downloader(), frames=rm.make_frame_extractor())
+        self.state = t.FailureState(self.state.path)
+
+        def resumed(ffmpeg, args):
+            self.assertEqual(args[args.index("-start_number") + 1], "3")
+            for index in range(3, 6):
+                with (out / (rm.FRAME_PATTERN % index)).open("xb") as frame:
+                    frame.write(b"jpg")
+
+        with patch.object(rm, "run_ffmpeg", side_effect=resumed) as ffmpeg:
+            self.assertEqual(self.run_process(fake_downloader(), frames=rm.make_frame_extractor()),
+                             (["media:" + url], []))
+        ffmpeg.assert_called_once()
+        transcript = (out / rm.TRANSCRIPT_NAME).read_text(encoding="utf-8")
+        self.assertIn("畫面_01.jpg", transcript)
+        self.assertIn("畫面_05.jpg", transcript)
+        self.assertNotIn("畫面_02.jpg", transcript)
+        self.assertEqual((out / "畫面_02.jpg").read_bytes(), b"")
+
+    def test_到上限只列好圖並註明不完整(self):
+        url = "https://youtu.be/abc"
+        self.add_request(url)
+        out = self.media_dir()
+        starts = []
+
+        def interrupted(ffmpeg, args):
+            start = int(args[args.index("-start_number") + 1])
+            starts.append(start)
+            with (out / (rm.FRAME_PATTERN % start)).open("xb") as frame:
+                frame.write(b"jpg")
+            with (out / (rm.FRAME_PATTERN % (start + 1))).open("xb"):
+                pass
+            raise rm.FrameExtractionTimeout("FFmpeg 擷取逾時")
+
+        key = "media:" + url
+        extract = rm.make_frame_extractor()
+        with patch.object(rm, "run_ffmpeg", side_effect=interrupted):
+            for attempt in range(1, t.MAX_FAILS):
+                self.assertEqual(self.run_process(fake_downloader(), frames=extract), ([], [key]))
+                self.state = t.FailureState(self.state.path)
+                self.assertEqual(self.state.fails("media-frames:" + ID), attempt)
+            self.assertEqual(self.run_process(fake_downloader(), frames=extract), ([key], []))
+            self.assertEqual(self.run_process(fake_downloader(), frames=extract), ([], []))
+        self.assertEqual(starts, [1, 3, 5])
+        transcript = (out / rm.TRANSCRIPT_NAME).read_text(encoding="utf-8")
+        self.assertIn("關鍵畫面可能不完整", transcript)
+        for start in starts:
+            self.assertIn(rm.FRAME_PATTERN % start, transcript)
+            self.assertNotIn(rm.FRAME_PATTERN % (start + 1), transcript)
+            self.assertEqual((out / (rm.FRAME_PATTERN % (start + 1))).read_bytes(), b"")
+
+    def test_舊狀態有失敗次數及既有圖片時沿用圖片(self):
+        url = "https://youtu.be/abc"
+        self.add_request(url)
+        self.state.path.write_text(json.dumps({"media:" + url: {"fails": 1}}), encoding="utf-8")
+        self.state = t.FailureState(self.state.path)
+        out = self.media_dir()
+        out.mkdir(parents=True)
+        (out / "畫面_01.jpg").write_bytes(b"old")
+        with patch.object(rm, "run_ffmpeg", side_effect=AssertionError("舊圖不用重拍")):
+            self.assertEqual(self.run_process(fake_downloader(), frames=rm.make_frame_extractor()),
+                             (["media:" + url], []))
+        self.assertEqual((out / "畫面_01.jpg").read_bytes(), b"old")
+        self.assertIn("畫面_01.jpg", (out / rm.TRANSCRIPT_NAME).read_text(encoding="utf-8"))
+
+    def test_補平均取樣中斷且無新圖時保留已完成的場景圖(self):
+        self.add_request("https://youtu.be/abc")
+        out = self.media_dir()
+        starts = []
+
+        def ffmpeg(ffmpeg, args):
+            start = int(args[args.index("-start_number") + 1])
+            starts.append(start)
+            if len(starts) == 2:
+                raise KeyboardInterrupt()
+            count = 1 if len(starts) == 1 else 3
+            for index in range(start, start + count):
+                with (out / (rm.FRAME_PATTERN % index)).open("xb") as frame:
+                    frame.write(b"jpg")
+
+        extract = rm.make_frame_extractor()
+        with patch.object(rm, "run_ffmpeg", side_effect=ffmpeg):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_process(fake_downloader(), frames=extract)
+            self.state = t.FailureState(self.state.path)
+            self.run_process(fake_downloader(), frames=extract)
+        self.assertEqual(starts, [1, 2, 2])
+        self.assertIn("畫面_01.jpg", (out / rm.TRANSCRIPT_NAME).read_text(encoding="utf-8"))
+
     def test_排程版由ffmpeg直接寫最終檔名且不搬移圖片(self):
         self.add_request("https://youtu.be/abc")
         cfg = self.root / "test-config.json"
@@ -219,9 +326,10 @@ class ProcessMediaTest(Base):
                     patch.object(Path, "unlink", side_effect=AssertionError("不可刪除圖片")), \
                     patch.object(rm.shutil, "copyfile", side_effect=AssertionError("不可複製圖片")), \
                     patch.object(t.cloud_io, "run", side_effect=run):
-                self.assertEqual(extract(original, out, 60), expected)
+                args = (original, out, 60, state, ID, t.MAX_FAILS)
+                self.assertEqual(extract(*args), (expected, False))
                 with patch.object(rm, "run_ffmpeg", side_effect=AssertionError("已有畫面要整組略過")):
-                    self.assertEqual(extract(original, out, 60), expected)
+                    self.assertEqual(extract(*args), (expected, False))
             self.assertEqual(expected[0].read_bytes(), b"new image")
             return [], []
 
@@ -249,14 +357,72 @@ class ProcessMediaTest(Base):
         self.assertFalse((self.media_dir() / rm.TRANSCRIPT_NAME).exists())
         self.assertFalse((self.media_dir() / rm.UNAVAILABLE_NAME).exists())
 
-    def test_ffmpeg逾時會中止並結束這一輪(self):
+    def test_ffmpeg逾時會計次並繼續處理下一支(self):
+        url = "https://youtu.be/abc"
+        next_url = "https://youtu.be/next"
+        self.add_request(url)
+        self.add_request(next_url, item_id="20261209-100001-abce")
+        dl = fake_downloader()
         real_popen = subprocess.Popen
         with patch.object(subprocess, "Popen") as popen:
             worker = popen.return_value
             worker.wait.side_effect = [subprocess.TimeoutExpired("ffmpeg", rm.FRAME_TIMEOUT), 1]
             popen.side_effect = lambda args, **kw: worker if args[0] == "ffmpeg" else real_popen(args, **kw)
-            self.check_drive_timeout(fake_downloader(), frames=rm.make_frame_extractor())
+            extract = rm.make_frame_extractor()
+
+            def frames(*args):
+                return (extract if args[1] == self.media_dir() else fake_frames())(*args)
+
+            self.assertEqual(self.run_process(dl, frames=frames), (["media:" + next_url], ["media:" + url]))
         worker.kill.assert_called_once()
+        self.assertEqual(dl.calls, [url, next_url])
+        self.assertEqual(self.state.fails("media-frames:" + ID), 1)
+        self.assertFalse((self.media_dir() / rm.TRANSCRIPT_NAME).exists())
+
+    def test_列出畫面逾時會結束這一輪且不計次(self):
+        real_run = t.cloud_io.run
+
+        def run(operation, label, timeout, *args):
+            if operation == "list_frames":
+                raise rm.CloudTimeout("同步資料夾逾時")
+            return real_run(operation, label, timeout, *args)
+
+        with patch.object(t.cloud_io, "run", side_effect=run):
+            self.check_drive_timeout(fake_downloader(), frames=rm.make_frame_extractor())
+        self.assertEqual(self.state.fails("media-frames:" + ID), 0)
+
+    def test_場景擷取正常但列出畫面逾時_下輪沿用場景圖(self):
+        self.add_request("https://youtu.be/abc")
+        out = self.media_dir()
+        real_run = t.cloud_io.run
+
+        def run(operation, label, timeout, *args):
+            if operation == "list_frames" and (out / "畫面_03.jpg").exists():
+                raise rm.CloudTimeout("同步資料夾逾時")
+            return real_run(operation, label, timeout, *args)
+
+        def ffmpeg(ffmpeg, args):
+            for index in range(1, 4):
+                (out / (rm.FRAME_PATTERN % index)).write_bytes(b"jpg")
+
+        extract = rm.make_frame_extractor()
+        with patch.object(t.cloud_io, "run", side_effect=run), patch.object(rm, "run_ffmpeg", side_effect=ffmpeg):
+            self.assertEqual(self.run_process(fake_downloader(), frames=extract), ([], []))
+        self.state = t.FailureState(self.state.path)
+        self.assertEqual(self.state.fails("media-frames:" + ID), 0)
+        with patch.object(rm, "run_ffmpeg", side_effect=AssertionError("已正常擷取，不應再執行")):
+            self.assertEqual(len(self.run_process(fake_downloader(), frames=extract)[0]), 1)
+        self.assertIn("畫面_03.jpg", (out / rm.TRANSCRIPT_NAME).read_text(encoding="utf-8"))
+
+    def test_ffmpeg錯誤保留安全摘要並去除路徑與網址(self):
+        def popen(args, *, stderr, **kwargs):
+            stderr.write(br"Error opening input: C:\private folder\clip.mp4 https://example.com/path?secret=1")
+            return SimpleNamespace(wait=lambda timeout: 12)
+
+        self.add_request("https://youtu.be/abc")
+        with patch.object(subprocess, "Popen", side_effect=popen):
+            with self.assertRaisesRegex(rm.FrameExtractionError, "^FFmpeg 結束碼 12：Error opening input$"):
+                rm.run_ffmpeg("ffmpeg", [])
 
     def test_寫逐字稿逾時會結束這一輪(self):
         def write(target, content):
@@ -318,9 +484,9 @@ class ProcessMediaTest(Base):
     def test_擷取器直接拿到最終資料夾(self):
         seen = []
 
-        def frames(video, out_dir, duration):
+        def frames(video, out_dir, duration, state, key, max_fails):
             seen.append(out_dir)
-            return fake_frames()(video, out_dir, duration)
+            return fake_frames()(video, out_dir, duration, state, key, max_fails)
 
         self.add_request("https://youtu.be/abc")
         self.run_process(fake_downloader(), frames=frames)
