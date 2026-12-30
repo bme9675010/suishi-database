@@ -1,10 +1,12 @@
 """在可終止的子程序內存取同步資料夾。"""
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -41,32 +43,63 @@ def _command(operation: str, result: Path, args: tuple[object, ...]) -> list[str
     return [sys.executable, str(Path(__file__).absolute()), str(result), operation, *map(str, args)]
 
 
+def wait_for_worker(worker: subprocess.Popen, label: str, timeout: float) -> int:
+    try:
+        return worker.wait(timeout=timeout)
+    except BaseException as exc:
+        # Popen 的 context manager 可能無限期等待，明確限制中止等待時間。
+        try:
+            worker.kill()
+            worker.wait(timeout=STOP_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            log.warning("%s的子程序未能及時確認結束（PID %d）", label, worker.pid)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise CloudTimeout(f"{label}超過 {timeout:g} 秒，下次排程再試。") from None
+        raise
+
+
+def _stderr_summary(stderr: Path) -> str:
+    # 只保留本專案的堆疊檔名、行號及例外類型，排除路徑、原始碼及例外訊息中的資料。
+    with stderr.open("rb") as reader:
+        size = reader.seek(0, os.SEEK_END)
+        reader.seek(max(0, size - 4096))
+        lines = reader.read(4096).decode("utf-8", errors="replace").splitlines()
+    summary = []
+    for line in lines:
+        frame = re.fullmatch(
+            r'  File "(?:[^"]*[/\\])?(cloud_io\.py|transcribe\.py|research_media\.py|<string>)",'
+            r' line (\d+)(?:, in .*)?', line,
+        )
+        if frame:
+            summary.append(f"{frame[1]}:{frame[2]}")
+        error = re.match(r"^([A-Za-z][A-Za-z0-9]{0,48}(?:Error|Exception))(?::|$)", line)
+        if error:
+            summary.append(error[1])
+    return "\n".join(summary[-5:])
+
+
 def run(operation: str, label: str, timeout: float, *args: object) -> Any:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("時間上限必須是正數")
-    with tempfile.TemporaryDirectory(prefix="suishi-io-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="suishi-io-", ignore_cleanup_errors=True) as tmp:
         result = Path(tmp) / "result.json"
+        stderr = Path(tmp) / "stderr.log"
         try:
-            worker = subprocess.Popen(
-                _command(operation, result, args), cwd=tmp,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            with stderr.open("wb") as error_log:
+                worker = subprocess.Popen(
+                    _command(operation, result, args),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=error_log,
+                )
         except OSError as exc:
             raise CloudIOError(f"{label}無法啟動：{exc}") from exc
-        try:
-            returncode = worker.wait(timeout=timeout)
-        except BaseException as exc:
-            # 不使用 Popen 的 context manager，它離開時可能無限期等待。
-            try:
-                worker.kill()
-                worker.wait(timeout=STOP_TIMEOUT)
-            except (OSError, subprocess.TimeoutExpired) as stop_error:
-                log.warning("%s的子程序未能及時確認結束（PID %d）：%s", label, worker.pid, stop_error)
-            if isinstance(exc, subprocess.TimeoutExpired):
-                raise CloudTimeout(f"{label}超過 {timeout:g} 秒，下次排程再試。") from None
-            raise
+        returncode = wait_for_worker(worker, label, timeout)
         if returncode:
-            raise CloudIOError(f"{label}的子程序異常結束（代碼 {returncode}）。")
+            try:
+                summary = _stderr_summary(stderr)
+            except OSError:
+                summary = ""
+            detail = f"\n{summary}" if summary else ""
+            raise CloudIOError(f"{label}的子程序異常結束（代碼 {returncode}）。{detail}")
         try:
             response = json.loads(result.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -87,17 +120,17 @@ def stage_audio(source: Path, local: Path, *, timeout: float = COPY_TIMEOUT,
 def publish(source: Path, target: Path, *, timeout: float = WRITE_TIMEOUT) -> bool:
     """將完整的本機檔案發布至同步資料夾，已有同名檔時回傳 False。"""
     stage = target.with_name(f".suishi-{uuid.uuid4().hex}.part")
-    with tempfile.TemporaryDirectory(prefix="suishi-publish-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="suishi-publish-", ignore_cleanup_errors=True) as tmp:
         receipt = Path(tmp) / "stage-owned"
         try:
             return run("publish", f"寫入 {target.name} ", timeout, source, target, stage, receipt)
         except (CloudIOError, KeyboardInterrupt):
             # 子程序確認獨佔建立後才留下本機憑據，避免清理不屬於這一輪的檔案。
-            if receipt.is_file():
-                try:
+            try:
+                if receipt.is_file():
                     run("cleanup", "清理同步暫存檔 ", CLEANUP_TIMEOUT, stage)
-                except CloudIOError as exc:
-                    log.warning("同步暫存檔可能尚未清掉（%s）：%s", stage, exc)
+            except (OSError, CloudIOError) as exc:
+                log.warning("同步暫存檔可能尚未清掉（%s）：%s", stage, exc)
             raise
 
 
@@ -172,14 +205,23 @@ def _scan(root: str, include_media: str) -> list[list[list[str]]]:
     return [jobs, media]
 
 
-def _inspect(audio: str, target: str) -> bool:
+def _inspect(audio: str, target: str) -> bool | None:
+    try:
+        mode = Path(audio).stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(mode):
+        return None
     try:
         Path(target).lstat()
     except FileNotFoundError:
-        if not stat.S_ISREG(Path(audio).stat().st_mode):
-            raise OSError("錄音路徑不是一般檔案")
         return True
     return False
+
+
+def _list_frames(directory: str) -> list[str]:
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    return sorted(fnmatch.filter(os.listdir(directory), "畫面_*.jpg"))
 
 
 def _worker(result: str, operation: str, *args: str) -> None:
@@ -187,6 +229,7 @@ def _worker(result: str, operation: str, *args: str) -> None:
         operations = {
             "scan": _scan,
             "inspect": _inspect,
+            "list_frames": _list_frames,
             "copy_audio": _copy_audio,
             "publish": _publish,
             "cleanup": lambda path: Path(path).unlink(missing_ok=True),

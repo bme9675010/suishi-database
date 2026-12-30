@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import cloud_io
 from cloud_io import CloudIOError, CloudTimeout
 
 log = logging.getLogger("transcribe")
@@ -134,45 +135,47 @@ def default_download(url: str, work_dir: Path, max_seconds: float) -> tuple[Path
 
 
 FRAME_PATTERN = "畫面_%02d.jpg"
+FRAME_TIMEOUT = 600
 
 
 def make_frame_extractor(ffmpeg: str = "ffmpeg", *,
-                         publish: Callable[[Path, Path], bool] | None = None) -> FrameExtractor:
+                         directory_timeout: float = cloud_io.WRITE_TIMEOUT) -> FrameExtractor:
     # 關鍵畫面由 ffmpeg 直接寫到最終資料夾、用最終檔名,Python 不讀、不改名、不刪任何圖片。
     # 以前是「寫到暫存 → Python 改名複製 → 刪掉原檔」,被公司防毒當成勒索軟體加密檔案,把 python.exe 刪掉(2026-12-22)。
     def extract(video: Path, out_dir: Path, duration: float) -> list[Path]:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        def list_frames() -> list[Path]:
+            names = cloud_io.run("list_frames", "檢查關鍵畫面 ", directory_timeout, out_dir)
+            return [out_dir / name for name in names]
+
+        existing = list_frames()
+        if existing:
+            return existing
         target = str(out_dir / FRAME_PATTERN)
         # 先抓「畫面切換」的時間點(換投影片、切到程式碼),最能代表影片在講什麼
         scale = "scale='min(1280,iw)':-2,format=yuvj420p"
         run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"select='gt(scene,0.3)',{scale}", "-fps_mode", "vfr",
                             "-frames:v", str(MAX_SCENE_FRAMES), "-q:v", "3", target])
-        frames = sorted(out_dir.glob("畫面_*.jpg"))
+        frames = list_frames()
         if len(frames) >= 3:
             return frames
-        # 畫面變化很少(例如一直是講者正面),改成平均取樣;同樣檔名,ffmpeg -y 直接覆蓋前面不到 3 張的結果
-        fps = EVEN_FRAMES / duration if duration > 0 else 0.1
-        run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"fps={fps:.6f},{scale}", "-frames:v", str(EVEN_FRAMES),
-                            "-q:v", "3", target])
-        return sorted(out_dir.glob("畫面_*.jpg"))
-    if publish is None:
-        return extract
-
-    def extract_and_publish(video: Path, out_dir: Path, duration: float) -> list[Path]:
-        # 排程的 ffmpeg 只寫本機。同步資料夾由有期限、且不覆寫原圖的子程序存取。
-        with tempfile.TemporaryDirectory(prefix="suishi-frames-") as tmp:
-            frames = []
-            for local in extract(video, Path(tmp), duration):
-                target = out_dir / local.name
-                publish(local, target)
-                frames.append(target)
+        # 畫面變化很少時補平均取樣，接續編號並保留已產生的畫面。
+        if [p.name for p in frames] != [FRAME_PATTERN % i for i in range(1, len(frames) + 1)]:
             return frames
-    return extract_and_publish
+        fps = EVEN_FRAMES / duration if duration > 0 else 0.1
+        run_ffmpeg(ffmpeg, ["-i", str(video), "-vf", f"fps={fps:.6f},{scale}", "-frames:v",
+                            str(EVEN_FRAMES - len(frames)), "-start_number", str(len(frames) + 1),
+                            "-q:v", "3", target])
+        return list_frames()
+    return extract
 
 
 def run_ffmpeg(ffmpeg: str, args: list[str]) -> None:
     # 用參數陣列、不經過 shell:網址或檔名裡的特殊字元不會被當成指令
-    subprocess.run([ffmpeg, "-v", "error", "-y", *args], check=True, capture_output=True, timeout=600)
+    worker = subprocess.Popen([ffmpeg, "-v", "error", "-n", *args], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    returncode = cloud_io.wait_for_worker(worker, "擷取關鍵畫面 ", FRAME_TIMEOUT)
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, ffmpeg)
 
 
 # ---------------------------------------------------------------------------

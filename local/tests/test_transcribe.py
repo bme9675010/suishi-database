@@ -6,6 +6,7 @@ local/transcribe.py 的回歸測試。只用標準函式庫,用假的 Whisper �
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -283,6 +284,61 @@ class RunLockTest(unittest.TestCase):
 
 
 class DriveTimeoutTest(LibraryTestCase):
+    def test_子程序殺掉後仍未結束_暫存清理不掩蓋逾時(self):
+        cloud = t.cloud_io
+        audio = self.add("A課/2026/07/錄音/x.m4a")
+        original_rmtree = shutil.rmtree
+
+        def locked_rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith("suishi-"):
+                handler = kwargs.get("onexc") or kwargs["onerror"]
+                error = PermissionError("模擬 Windows 檔案仍被占用")
+                handler(shutil.rmtree, path, error if "onexc" in kwargs else (type(error), error, None))
+                return
+            return original_rmtree(path, *args, **kwargs)
+
+        with patch.object(tempfile, "tempdir", self._tmp.name), \
+                patch.object(cloud.subprocess, "Popen") as popen, \
+                patch.object(shutil, "rmtree", side_effect=locked_rmtree):
+            worker = popen.return_value
+            worker.pid = 123
+            worker.wait.side_effect = subprocess.TimeoutExpired("worker", 1)
+            result, _ = self.run_one(audio, FakeModel())
+            self.assertTrue(result.drive_timed_out)
+            self.assertEqual(result.skipped, [str(audio)])
+            self.assertEqual(result.failed, [])
+            worker.kill.assert_called_once()
+            self.assertEqual(worker.wait.call_count, 2)
+            self.assertNotIn("cwd", popen.call_args.kwargs)
+            worker.reset_mock()
+            with self.assertRaises(cloud.CloudTimeout):
+                t.write_atomically(self.root / "逐字稿.txt", "測試內容")
+            worker.kill.assert_called_once()
+            self.assertEqual(worker.wait.call_count, 2)
+
+    def test_異常子程序只回傳安全的錯誤摘要(self):
+        cloud = t.cloud_io
+        program = 'raise ValueError("token=example-secret\\n完整筆記內容")'
+        with patch.object(cloud, "_command", return_value=[sys.executable, "-c", program]):
+            with self.assertRaises(cloud.CloudIOError) as raised:
+                cloud.run("inspect", "檢查 ", 10)
+        message = str(raised.exception)
+        self.assertIn("<string>:1", message)
+        self.assertIn("ValueError", message)
+        self.assertNotIn("example-secret", message)
+        self.assertNotIn("完整筆記內容", message)
+
+    def test_指定不存在的錄音回傳一(self):
+        audio = self.root / "missing.m4a"
+        target = t.transcript_path_for(audio)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cfg = self.root / "test-config.json"
+        cfg.write_text(json.dumps({"library_root": str(self.root)}), encoding="utf-8")
+        with patch.object(t, "setup_logging", return_value=cfg):
+            self.assertEqual(t.main(["--config", str(cfg), "--file", str(audio)]), 1)
+            target.write_text("已有逐字稿", encoding="utf-8")
+            self.assertEqual(t.main(["--config", str(cfg), "--file", str(audio)]), 1)
+
     def stall_worker(self, operation, script):
         # 在真實子程序內模擬卡住；父程序仍走正式的啟動、等待、中止與清理。
         cloud = t.cloud_io

@@ -370,7 +370,7 @@ def render_transcript(job: Job, segments: list[dict[str, Any]], meta: dict[str, 
 
 def write_atomically(target: Path, content: str, *, timeout: float = cloud_io.WRITE_TIMEOUT) -> bool:
     """用本機暫存檔準備完整內容，再由子程序發布。"""
-    with tempfile.TemporaryDirectory(prefix="suishi-text-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="suishi-text-", ignore_cleanup_errors=True) as tmp:
         source = Path(tmp) / "transcript.txt"
         source.write_text(content, encoding="utf-8", newline="\n")
         return cloud_io.publish(source, target.absolute(), timeout=timeout)
@@ -401,7 +401,7 @@ def process(jobs: Iterable[Job], transcriber: Transcriber, state: FailureState,
         log.info("轉錄中:%s", job.audio)
         started = time.monotonic()
         try:
-            with tempfile.TemporaryDirectory(prefix="suishi-audio-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="suishi-audio-", ignore_cleanup_errors=True) as tmp:
                 local_audio = Path(tmp) / job.audio.name
                 cloud_io.stage_audio(job.audio.absolute(), local_audio,
                                      timeout=float(config["drive_read_timeout_seconds"]),
@@ -470,6 +470,9 @@ def main(argv: list[str] | None = None) -> int:
             audio = Path(os.path.abspath(args.file))
             target = transcript_path_for(audio)
             pending = cloud_io.run("inspect", f"檢查錄音 {audio.name} ", scan_timeout, audio, target)
+            if pending is None:
+                log.error("找不到指定的錄音檔：%s", audio)
+                return 1
             jobs = [Job(audio, target, course_name_for(audio))] if pending else []
         else:
             jobs, media_jobs = _scan_jobs(root, scan_timeout, include_media=True)
@@ -506,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_seconds=float(config["media_max_hours"]) * 3600,
                 frame_extractor=research_media.make_frame_extractor(
                     config["ffmpeg_path"],
-                    publish=lambda source, target: cloud_io.publish(source, target, timeout=write_timeout),
+                    directory_timeout=write_timeout,
                 ),
                 retry_failed=args.retry_failed)
 
